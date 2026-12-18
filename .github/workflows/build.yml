@@ -37,7 +37,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Android SDK (уже есть на раннере): принять лицензии и поставить нужные пакеты
+      - name: Android SDK - принять лицензии и поставить пакеты
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" || true
