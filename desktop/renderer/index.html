@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; script-src 'self'">
+<title>Nova</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="titlebar">
+    <div class="brand"><img src="logo.png" alt=""><span>NOVA</span></div>
+    <div id="tabs" role="tablist"></div>
+    <button id="newtab" class="icon-btn" title="Новая вкладка (Ctrl+T)"></button>
+    <button id="newmenu" class="icon-btn small" title="Режимы"></button>
+  </header>
+  <aside id="side"></aside>
+  <main id="main">
+    <div id="toolbar">
+      <button id="back" class="icon-btn" title="Назад"></button>
+      <button id="fwd" class="icon-btn" title="Вперёд"></button>
+      <button id="reload" class="icon-btn" title="Обновить"></button>
+      <div id="addrbox">
+        <span id="badge" hidden></span>
+        <input id="addr" spellcheck="false" autocomplete="off" placeholder="Введите запрос или адрес сайта…">
+      </div>
+      <button id="keybtn" class="icon-btn" title="Менеджер паролей"></button>
+    </div>
+    <div id="infobar" hidden></div>
+    <div id="content">
+      <div id="views"></div>
+      <section id="panel" hidden></section>
+    </div>
+  </main>
+</div>
+<div id="overlay"></div>
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

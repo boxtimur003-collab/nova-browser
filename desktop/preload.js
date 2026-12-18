@@ -1,0 +1,36 @@
+'use strict';
+// Мост между интерфейсом браузера (renderer) и главным процессом.
+const { contextBridge, ipcRenderer } = require('electron');
+const inv = (c, ...a) => ipcRenderer.invoke(c, ...a);
+const ALLOWED = ['open-tab', 'cmd', 'download'];
+
+contextBridge.exposeInMainWorld('nova', {
+  info: () => inv('app:info'),
+  prepare: (partition, mode) => inv('session:prepare', partition, mode),
+  incogReset: (partition) => inv('incog:reset', partition),
+  envs: {
+    list: () => inv('env:list'),
+    create: () => inv('env:create'),
+    rename: (id, name) => inv('env:rename', id, name),
+    touch: (id) => inv('env:touch', id),
+    remove: (id) => inv('env:remove', id)
+  },
+  history: {
+    add: (url, title) => inv('history:add', url, title),
+    list: (q) => inv('history:list', q),
+    clear: () => inv('history:clear')
+  },
+  vault: {
+    status: () => inv('vault:status'),
+    setPin: (pin) => inv('vault:setPin', pin),
+    unlock: (pin) => inv('vault:unlock', pin),
+    lock: () => inv('vault:lock'),
+    list: () => inv('vault:list'),
+    reveal: (id) => inv('vault:reveal', id),
+    check: (o, u, p) => inv('vault:check', o, u, p),
+    save: (o, u, p, env) => inv('vault:save', o, u, p, env),
+    find: (o) => inv('vault:find', o),
+    remove: (id) => inv('vault:remove', id)
+  },
+  on: (ch, fn) => { if (ALLOWED.includes(ch)) ipcRenderer.on(ch, (_e, ...a) => fn(...a)); }
+});
