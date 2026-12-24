@@ -29,13 +29,23 @@ test('desktop and Android local start pages embed exactly the canonical theme to
  const desktop=fs.readFileSync(path.resolve(__dirname,'../renderer/start.html'),'utf8');
  const android=fs.readFileSync(path.resolve(__dirname,'../../android/app/src/main/assets/start.html'),'utf8');
  assert.equal(desktop,android);
- const block=desktop.match(/\/\* TIMUR_THEME_PALETTES_BEGIN \*\/\n([\s\S]*?)\n\/\* TIMUR_THEME_PALETTES_END \*\//)?.[1];
- assert.ok(block);
- for(const p of Object.values(T.palettes)){
-  const expected=':root[data-theme="'+p.id+'"]{color-scheme:'+p.scheme+';'+Object.entries(p.colors).map(([k,v])=>'--'+k+':'+v).join(';')+';--glass:var(--surf);--glow:'+p.colors.acc+'12}';
-  assert.ok(block.split('\n').includes(expected),p.id+' start tokens');
- }
- assert.equal(block.split('\n').length,Object.keys(T.palettes).length);
+ // Git's Windows checkout can use CRLF. Accept either line terminator
+ // during marker extraction only; raw desktop/Android equality remains above,
+ // and every complete palette declaration must still match exactly.
+ const checkPaletteBlock=(source)=>{
+  const block=source.match(/\/\* TIMUR_THEME_PALETTES_BEGIN \*\/\r?\n([\s\S]*?)\r?\n\/\* TIMUR_THEME_PALETTES_END \*\//)?.[1];
+  assert.ok(block);
+  const lines=block.split(/\r?\n/);
+  for(const p of Object.values(T.palettes)){
+   const expected=':root[data-theme="'+p.id+'"]{color-scheme:'+p.scheme+';'+Object.entries(p.colors).map(([k,v])=>'--'+k+':'+v).join(';')+';--glass:var(--surf);--glow:'+p.colors.acc+'12}';
+   assert.ok(lines.includes(expected),p.id+' start tokens');
+  }
+  assert.equal(lines.length,Object.keys(T.palettes).length);
+ };
+ checkPaletteBlock(desktop);
+ checkPaletteBlock(desktop.replace(/\r?\n/g,'\n'));
+ checkPaletteBlock(desktop.replace(/\r?\n/g,'\r\n'));
+ assert.throws(()=>checkPaletteBlock(desktop.replace('--glow:#a7b5ff12','--glow:#00000012')),/dark start tokens/);
  assert.match(desktop,/default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'/);
  assert.ok(desktop.includes(JSON.stringify(Object.keys(T.palettes))+".includes(theme)?theme:'dark'"));
 });
