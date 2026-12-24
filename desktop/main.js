@@ -407,7 +407,8 @@ chromeHandle('guest:find',(_e,id,query,direction,generation,epoch)=>{
   else if(!existing||existing.query!==query||!existing.final||existing.matches<1)return null;
   try{
     const requestId=wc.findInPage(query,{forward:direction!=='prev',findNext:direction==='initial',matchCase:false});
-    if(!Number.isSafeInteger(requestId)||requestId<=0){wc.stopFindInPage('clearSelection');findStates.delete(wc);return null;}
+    // Chromium 156 starts FindRequestManager at -1 then increments: ID 0 is valid.
+    if(!Number.isSafeInteger(requestId)||requestId<0){wc.stopFindInPage('clearSelection');findStates.delete(wc);return null;}
     findStates.set(wc,{query,generation,epoch,requestId,final:false,matches:0});return requestId;
   }catch{try{wc.stopFindInPage('clearSelection');}catch{}findStates.delete(wc);return null;}
 });

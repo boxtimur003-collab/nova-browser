@@ -271,7 +271,7 @@ function openFind(){
 }
 function currentFind(tab,generation){return F.open&&F.tab===tab&&cur()===tab&&F.generation===generation;}
 function receiveFind(result){
-  if(!F.open||result?.wcId!==F.tab?.wcId||result.epoch!==F.epoch||result.generation!==F.generation||!Number.isSafeInteger(result.requestId)||result.requestId<=0)return;
+  if(!F.open||result?.wcId!==F.tab?.wcId||result.epoch!==F.epoch||result.generation!==F.generation||!Number.isSafeInteger(result.requestId)||result.requestId<0)return;
   if(F.requestId===null){F.pendingResult=result;return;}
   if(result.requestId!==F.requestId||!Number.isSafeInteger(result.matches)||result.matches<0||!Number.isSafeInteger(result.index)||result.index<0||result.index>result.matches)return;
   F.requesting=false;F.matches=result.matches;
@@ -283,7 +283,7 @@ async function issueFind(direction,generation,query){
   const ready=await syncFindGuest();if(!currentFind(t,generation))return;
   const requestId=ready?await Promise.resolve(nova.findGuest?.(t.wcId,query,direction,generation,F.epoch)).catch(()=>null):null;
   if(!currentFind(t,generation))return;
-  if(!Number.isSafeInteger(requestId)||requestId<=0){
+  if(!Number.isSafeInteger(requestId)||requestId<0){
     F.requesting=false;F.matches=0;F.pendingResult=null;findStatus('Поиск недоступен');return;
   }
   F.requestId=requestId;if(F.pendingResult){const result=F.pendingResult;F.pendingResult=null;receiveFind(result);}

@@ -20,7 +20,7 @@ function harness(fixture,config={}){
   setWindowOpenHandler(h){this.popup=h;} setWebRTCIPHandlingPolicy(v){this.webrtc=v;} getType(){return this.type;} getURL(){return this.url;}
   isDestroyed(){return this.destroyed;} isFocused(){return this.focus;} close(){this.destroyed=true;}
   send(...args){this.sent.push(args);}
-  findInPage(query,opts){const id=this.finds.length+1;this.finds.push({query,opts,id});return id;}
+  findInPage(query,opts){const id=Object.hasOwn(this,'overrideFindId')?this.overrideFindId:this.finds.length;this.finds.push({query,opts,id});return id;}
   stopFindInPage(action){this.stops.push(action);}
   getZoomMode(){return this.zoomMode;}getZoomFactor(){return this.zoomFactor;}isLoadingMainFrame(){return this.loadingMain;}
   setZoomFactor(factor){this.zoomChanges.push(factor);if(!this.rejectZoom)this.zoomFactor=factor;}
@@ -195,29 +195,30 @@ test('find IPC scopes active owned guest, native options, final IDs and lifecycl
  for(const query of ['', 'x'.repeat(257),'t\x00'])assert.equal(h.call('guest:find',a.id,query,'initial',1,1),null);
  h.win.visible=false;assert.equal(h.call('guest:find',a.id,'token','initial',1,1),null);h.win.visible=true;
  h.win.focus=false;assert.equal(h.call('guest:find',a.id,'token','initial',1,1),null);h.win.focus=true;
- assert.equal(h.call('guest:find',a.id,'token','initial',1,1),1);
+ assert.equal(h.call('guest:find',a.id,'token','initial',1,1),0);
  assert.equal(a.finds[0].opts.findNext,true);assert.equal(a.finds[0].opts.forward,true);
  assert.equal(h.call('guest:find',a.id,'token','next',2,1),null);
- a.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:1,finalUpdate:false});
- a.emit('found-in-page',{}, {requestId:2,matches:3,activeMatchOrdinal:1,finalUpdate:true});
- b.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:1,finalUpdate:true});
- assert.equal(h.chrome.sent.length,0);
+ a.emit('found-in-page',{}, {requestId:0,matches:3,activeMatchOrdinal:1,finalUpdate:false});
  a.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:1,finalUpdate:true});
- assert.equal(h.chrome.sent[0][0],'find:result');assert.equal(h.chrome.sent[0][1].generation,1);
+ b.emit('found-in-page',{}, {requestId:0,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+ assert.equal(h.chrome.sent.length,0);
+ a.emit('found-in-page',{}, {requestId:0,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+ assert.equal(h.chrome.sent[0][0],'find:result');assert.equal(h.chrome.sent[0][1].generation,1);assert.equal(h.chrome.sent[0][1].requestId,0);
  assert.equal(h.call('guest:find',a.id,'wrong','next',2,1),null);
- assert.equal(h.call('guest:find',a.id,'token','prev',2,1),2);
+ assert.equal(h.call('guest:find',a.id,'token','prev',2,1),1);
  assert.equal(a.finds[1].opts.findNext,false);assert.equal(a.finds[1].opts.forward,false);
- a.emit('found-in-page',{}, {requestId:2,matches:3,activeMatchOrdinal:3,finalUpdate:true});
+ a.emit('found-in-page',{}, {requestId:0,matches:99,activeMatchOrdinal:99,finalUpdate:true});assert.equal(h.chrome.sent.length,1);
+ a.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:3,finalUpdate:true});
  assert.equal(h.chrome.sent.at(-1)[1].index,3);
  assert.equal(h.call('guest:active',b.id,true,1),true);assert.deepEqual(a.stops,['clearSelection']);
- a.emit('found-in-page',{}, {requestId:2,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+ a.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:1,finalUpdate:true});
  assert.equal(h.chrome.sent.length,2);
- assert.equal(h.call('guest:find',b.id,'private-token','initial',3,1),1);
+ assert.equal(h.call('guest:find',b.id,'private-token','initial',3,1),0);
  b.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});
  assert.deepEqual(b.stops,['clearSelection']);assert.equal(h.chrome.sent.at(-1)[0],'find:closed');assert.equal(h.chrome.sent.at(-1)[1].wcId,b.id);assert.equal(h.chrome.sent.at(-1)[1].epoch,1);
  assert.equal(h.call('guest:find',b.id,'private-token','initial',4,1),null);
  assert.equal(h.call('guest:active',b.id,true,2),true);assert.equal(h.call('guest:find',b.id,'private-token','initial',4,1),null);
- assert.equal(h.call('guest:find',b.id,'private-token','initial',4,2),2);
+ assert.equal(h.call('guest:find',b.id,'private-token','initial',4,2),1);
  assert.equal(h.call('guest:stop-find',b.id,1),false);assert.equal(b.stops.length,1);
  assert.equal(h.call('guest:stop-find',b.id,2),true);assert.equal(b.stops.length,2);assert.equal(h.writes.length,0);
 });
@@ -293,4 +294,18 @@ test('theme IPC accepts only static approved palette IDs and uses matching chrom
  for(const invalid of ['system','__proto__','constructor','#ff0000','url(https://fixture.test)',{},null])assert.equal(h.call('chrome:theme',invalid),false);
  assert.throws(()=>h.handlers.get('chrome:theme')({sender:{},senderFrame:h.chrome.mainFrame},'dark'),/Непроверенный/);
  assert.equal(h.writes.length,0);
+});
+
+test('find native result ID zero is valid while negative, null or invalid IDs remain denied',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');const wc=h.attach('persist:nova-main').wc;
+ assert.equal(h.call('guest:active',wc.id,true,1),true);
+ for(const invalid of [-1,null,NaN,Infinity,'0',.5]){
+  wc.overrideFindId=invalid;
+  assert.equal(h.call('guest:find',wc.id,'synthetic','initial',1,1),null);
+  wc.emit('found-in-page',{}, {requestId:invalid,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+  assert.equal(h.chrome.sent.length,0);
+ }
+ wc.overrideFindId=0;assert.equal(h.call('guest:find',wc.id,'synthetic','initial',2,1),0);
+ wc.emit('found-in-page',{}, {requestId:0,matches:2,activeMatchOrdinal:1,finalUpdate:true});
+ assert.equal(h.chrome.sent.at(-1)[1].requestId,0);assert.equal(h.chrome.sent.at(-1)[1].generation,2);
 });
