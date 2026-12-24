@@ -18,6 +18,7 @@ const I = {
   fwd: '<path d="M9 5l7 7-7 7"/>',
   reload: '<path d="M20 12a8 8 0 11-2.3-5.7M20 4v5h-5"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  minus: '<path d="M5 12h14"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   chev: '<path d="M6 9l6 6 6-6"/>',
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
@@ -152,6 +153,7 @@ function popupMenu(anchor, items) {
   const close = () => { o.classList.remove('on'); o.innerHTML = '';anchor.setAttribute('aria-expanded','false');anchor.focus(); };
   for (const it of items) {
     if(!it){m.appendChild(h('hr'));continue;}
+    if(it.zoom){m.appendChild(makeZoomRow());continue;}
     const b = h('button', '', `${svg(it.icon, 16)}<span>${esc(it.label)}</span>`);
     b.setAttribute('role','menuitem');
     b.onclick = () => { close(); it.fn(); }; m.appendChild(b);
@@ -160,8 +162,13 @@ function popupMenu(anchor, items) {
   bg.onkeydown = (e) => {
     if(e.key==='Escape'){e.preventDefault();close();}
     if(e.key==='Tab'){close();return;}
+    const zoomRow=e.target.closest?.('.zoom-row');
+    if(zoomRow&&['ArrowLeft','ArrowRight'].includes(e.key)){
+      e.preventDefault();const controls=[...zoomRow.querySelectorAll('button:not(:disabled)')],i=controls.indexOf(document.activeElement);
+      controls[(i+(e.key==='ArrowRight'?1:-1)+controls.length)%controls.length]?.focus();return;
+    }
     if(['ArrowDown','ArrowUp','Home','End'].includes(e.key)){
-      e.preventDefault();const buttons=[...m.querySelectorAll('button')],i=buttons.indexOf(document.activeElement);
+      e.preventDefault();const buttons=[...m.querySelectorAll('button:not(:disabled)')],i=buttons.indexOf(document.activeElement);
       buttons[e.key==='Home'?0:e.key==='End'?buttons.length-1:(i+(e.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length]?.focus();
     }
   };
@@ -177,6 +184,57 @@ function showBar(t, html, actions) {
   b.hidden = false; S.barTab = t.id;
 }
 function hideBar() { $('#infobar').hidden = true; S.barTab = null; }
+
+/* ============ масштаб текущей вкладки ============ */
+// The UI never serializes a zoom level. The only source of truth is the
+// native isolated WebContents; unavailable mode is explicitly shown.
+function zoomEligible(t){
+  return !!t?.ready&&!t.failed&&!t.mainPending&&Number.isSafeInteger(t.wcId)&&!!nativeTarget(t.committedUrl);
+}
+async function requestZoom(t,action,menuRow=null){
+  const context=reopenContextEpoch;
+  const stillHere=()=>!activeModal&&!document.hidden&&cur()===t&&zoomEligible(t)&&reopenContextEpoch===context&&
+    (menuRow?menuRow.isConnected&&$('#overlay').contains(menuRow):!$('#overlay').classList.contains('on'));
+  if(!stillHere())return null;
+  const ready=await syncFindGuest();
+  if(!ready||!stillHere())return null;
+  const value=await Promise.resolve(nova.zoomGuest?.(t.wcId,action)).catch(()=>null);
+  return stillHere()&&Number.isSafeInteger(value)&&value>=50&&value<=200?value:null;
+}
+let zoomFeedback=0;
+async function shortcutZoom(action){
+  if(activeModal||$('#overlay').classList.contains('on'))return;
+  const t=cur(),context=reopenContextEpoch,feedback=++zoomFeedback;
+  const value=await requestZoom(t,action);
+  if(feedback!==zoomFeedback||cur()!==t||activeModal||document.hidden||reopenContextEpoch!==context)return;
+  toast(value===null?'Масштаб вкладки недоступен':'Масштаб вкладки: '+value+'%');
+}
+function makeZoomRow(){
+  const t=cur(),row=h('div','zoom-row'),label=h('span','zoom-label','Масштаб'),controls=h('div','zoom-controls');
+  row.setAttribute('role','group');row.setAttribute('aria-label','Масштаб текущей вкладки');
+  const minus=h('button','zoom-step',svg('minus',16)),reset=h('button','zoom-reset','—'),plus=h('button','zoom-step',svg('plus',16));
+  for(const [button,name] of [[minus,'Уменьшить масштаб вкладки'],[reset,'Сбросить масштаб вкладки'],[plus,'Увеличить масштаб вкладки']]){
+    button.setAttribute('role','menuitem');button.setAttribute('aria-label',name);button.title=name;button.disabled=true;
+  }
+  minus.title+=' (Ctrl+-)';plus.title+=' (Ctrl++)';reset.title+=' (Ctrl+0)';
+  reset.setAttribute('aria-live','polite');controls.append(minus,reset,plus);row.append(label,controls);
+  let busy=false;
+  async function update(action){
+    if(busy||!row.isConnected)return;
+    busy=true;row.setAttribute('aria-busy','true');
+    const value=await requestZoom(t,action,row);
+    if(!row.isConnected)return;
+    busy=false;row.setAttribute('aria-busy','false');
+    reset.textContent=value===null?'—':value+'%';
+    reset.setAttribute('aria-label',value===null?'Масштаб вкладки недоступен':'Сбросить масштаб вкладки, сейчас '+value+'%');
+    row.title=value===null?'Масштаб вкладки недоступен':'Масштаб только этой вкладки, до её закрытия';
+    for(const button of [minus,reset,plus])button.disabled=value===null;
+    if(value===null)label.textContent='Недоступен';else label.textContent='Масштаб';
+  }
+  minus.onclick=()=>void update('out');reset.onclick=()=>void update('reset');plus.onclick=()=>void update('in');
+  queueMicrotask(()=>void update('get'));
+  return row;
+}
 
 /* ============ поиск на текущей странице ============ */
 // Queries and results live only in this transient chrome state.
@@ -630,7 +688,7 @@ panels.settings = (p) => {
     <label for="se">Поисковая система</label>
     <select class="field" id="se" style="margin-top:6px">${Object.entries(ENG).map(([k, v]) => `<option value="${k}"${k === cfg.engine ? ' selected' : ''}>${v[0]}</option>`).join('')}</select>
     <label class="chk"><input type="checkbox" id="une"${cfg.ultraNewEnv ? ' checked' : ''}><span>Ссылки из вкладки Ultra открывать в новой изолированной среде. Касается явно выбранных ссылок. Сайтовые всплывающие окна временно заблокированы; вход через них может не работать.</span></label>
-    <p class="sub">Горячие клавиши: Ctrl+T новая вкладка, Ctrl+Shift+N инкогнито, Ctrl+Shift+U Ultra, Ctrl+W закрыть, Ctrl+Shift+T вернуть закрытую обычную вкладку, Ctrl+L адрес, Ctrl+F поиск на странице, F12 инструменты.</p>`;
+    <p class="sub">Горячие клавиши: Ctrl+T новая вкладка, Ctrl+Shift+N инкогнито, Ctrl+Shift+U Ultra, Ctrl+W закрыть, Ctrl+Shift+T вернуть закрытую обычную вкладку, Ctrl+L адрес, Ctrl+F поиск на странице, Ctrl+плюс, Ctrl+минус и Ctrl+0 масштаб вкладки, F12 инструменты.</p>`;
   const recovery=$('#session-replace',p);if(recovery)recovery.onclick=async()=>{if(!await modal({title:'Заменить старую сессию?',text:'Список старых вкладок будет заменён текущими. Данные сайтов, история и пароли не очищаются.',ok:'Заменить',danger:true}))return;S.sessionReadOnly=false;if(persist())toast('Текущая сессия сохранена');rerender();};
   $('#theme',p).onchange=e=>{cfg.theme=e.target.value;applyTheme();saveCfg();refreshLocalStarts();};
   $('#se', p).onchange = (e) => { cfg.engine = e.target.value; saveCfg();refreshLocalStarts(); };
@@ -648,6 +706,9 @@ function cmd(c) {
   if(activeModal)return;
   const t = cur(), i = S.tabs.indexOf(t);
   switch (c) {
+    case 'zoomin': void shortcutZoom('in');break;
+    case 'zoomout': void shortcutZoom('out');break;
+    case 'zoomreset': void shortcutZoom('reset');break;
     case 'reopen': void reopenClosed();break;
     case 'find': openFind();break;
     case 'findclose': closeFind();break;
@@ -692,6 +753,7 @@ async function init() {
     {icon:'bolt',label:'Новый профиль Ultra',fn:()=>openTab({mode:'ultra'})},null,
     {icon:'home',label:'Домашняя страница',fn:()=>{const t=cur();if(t){closePanel();navigate(startUrl(t.mode),true);}}},
     {icon:'search',label:'Найти на странице',fn:openFind},
+    {zoom:true},
     {icon:'clock',label:'История',fn:()=>showPanel('history')},
     {icon:'download',label:'Загрузки',fn:()=>showPanel('downloads')},
     {icon:'layers',label:'Профили Ultra',fn:()=>showPanel('envs')},
@@ -708,6 +770,9 @@ async function init() {
   document.addEventListener('keydown',e=>{
     if(activeModal||$('#overlay').classList.contains('on'))return;
     if(e.key.toLowerCase()==='t'&&(e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey){e.preventDefault();if(!e.repeat)void reopenClosed();}
+    else if((e.ctrlKey||e.metaKey)&&!e.altKey&&['+','='].includes(e.key)){e.preventDefault();if(!e.repeat)void shortcutZoom('in');}
+    else if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key==='-'){e.preventDefault();if(!e.repeat)void shortcutZoom('out');}
+    else if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key==='0'){e.preventDefault();if(!e.repeat)void shortcutZoom('reset');}
     else if(e.key.toLowerCase()==='f'&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey){e.preventDefault();openFind();}
     else if(F.open&&e.key==='Escape'){e.preventDefault();closeFind();}
     else if(F.open&&e.key==='F3'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();stepFind(e.shiftKey?'prev':'next');}

@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('nova', {
   incogReset: (partition) => inv('incog:reset', partition),
   activeGuest: (id,open,epoch) => inv('guest:active',id,open,epoch),
   findGuest: (id,query,direction,generation,epoch) => inv('guest:find',id,query,direction,generation,epoch),
+  zoomGuest: (id,action) => inv('guest:zoom',id,action),
   stopFind: (id,epoch) => inv('guest:stop-find',id,epoch),
   envs: {
     list: () => inv('env:list'),

@@ -93,6 +93,29 @@ function ownedGuest(id){
   if(!Number.isSafeInteger(id)||id<=0||!win||win.isDestroyed())return null;
   try{const wc=webContents.fromId(id);return wc&&!wc.isDestroyed()&&wc.getType()==='webview'&&guestModes.has(wc)&&guestOwners.get(wc)===win.webContents&&wc.hostWebContents===win.webContents?wc:null;}catch{return null;}
 }
+// Exact Electron 45.8.2 isolated mode was tested with native same-origin peers
+// and a fresh process. Never use default/origin mode or renderer-side zoom.
+const ZOOM_STEPS=[50,67,80,90,100,110,125,150,175,200];
+function nativeZoom(wc,action){
+  if(!wc||wc!==activeFindGuest||!win?.isFocused()||!win.isVisible()||
+    !['get','in','out','reset'].includes(action))return null;
+  try{
+    if(wc.getZoomMode()!=='isolated'||wc.isLoadingMainFrame()||
+      (!webUrl(wc.getURL())&&!exactLocalPage(wc.getURL(),START_URL)))return null;
+    const raw=wc.getZoomFactor();
+    // A native out-of-band value is unsupported; never silently normalize
+    // another setting or force it back into our interval. Tiny epsilon is
+    // only for native floating-point representation at the two endpoints.
+    if(!Number.isFinite(raw)||raw<0.5-1e-6||raw>2+1e-6)return null;
+    const current=Math.round(raw*100);
+    if(action==='get')return current;
+    const target=action==='reset'?100:action==='in'?(ZOOM_STEPS.find(x=>x>current)??200):([...ZOOM_STEPS].reverse().find(x=>x<current)??50);
+    if(Math.abs(raw-target/100)>0.001)wc.setZoomFactor(target/100);
+    const actual=wc.getZoomFactor();
+    return wc.getZoomMode()==='isolated'&&Number.isFinite(actual)&&Math.abs(actual-target/100)<0.001?target:null;
+  }catch{return null;}
+}
+
 
 const permissionGrants = new WeakMap();
 let permissionPending = false;
@@ -239,6 +262,8 @@ function createWindow() {
     wp.nodeIntegration = false; wp.nodeIntegrationInSubFrames = false; wp.nodeIntegrationInWorker = false;
     wp.contextIsolation = true; wp.sandbox = true; wp.webSecurity = true;
     wp.allowRunningInsecureContent = false; wp.webviewTag = false;
+    // Set before first navigation, so no change can touch the shared origin map.
+    wp.zoomMode='isolated';wp.zoomFactor=1;
     // Main process denies all real popup creation and only opens approved links.
     delete params.allowpopups;
 
@@ -275,6 +300,9 @@ app.on('web-contents-created', (_e, wc) => {
     if(wc!==activeFindGuest||!win?.isFocused()||!win.isVisible()||input.type!=='keyDown'||input.isAutoRepeat)return;
     const key=String(input.key||'').toLowerCase();let command=null;
     if(key==='t'&&(input.control||input.meta)&&input.shift&&!input.alt)command='reopen';
+    else if((input.control||input.meta)&&!input.alt&&['+','='].includes(key))command='zoomin';
+    else if((input.control||input.meta)&&!input.alt&&!input.shift&&key==='-')command='zoomout';
+    else if((input.control||input.meta)&&!input.alt&&!input.shift&&key==='0')command='zoomreset';
     else if(key==='f'&&(input.control||input.meta)&&!input.alt&&!input.shift)command='find';
     else if(findPanelActive&&!input.control&&!input.meta&&!input.alt&&key==='f3')command=input.shift?'findprev':'findnext';
     else if(findPanelActive&&key==='escape'&&!input.control&&!input.meta&&!input.alt)command='findclose';
@@ -323,6 +351,9 @@ function buildMenu() {
       { label: 'Найти на странице', accelerator: 'CmdOrCtrl+F', click: c('find') },
       { label: 'Следующее совпадение', accelerator: 'F3', click: c('findnext') },
       { label: 'Предыдущее совпадение', accelerator: 'Shift+F3', click: c('findprev') },
+      { label: 'Увеличить масштаб вкладки', accelerator: 'CmdOrCtrl+Plus', click: c('zoomin') },
+      { label: 'Уменьшить масштаб вкладки', accelerator: 'CmdOrCtrl+-', click: c('zoomout') },
+      { label: 'Сбросить масштаб вкладки', accelerator: 'CmdOrCtrl+0', click: c('zoomreset') },
       { label: 'Обновить', accelerator: 'CmdOrCtrl+R', click: c('reload') },
       { label: 'Назад', accelerator: 'Alt+Left', click: c('back') },
       { label: 'Вперёд', accelerator: 'Alt+Right', click: c('forward') },
@@ -359,6 +390,7 @@ chromeHandle('guest:active',(_e,id,open,epoch)=>{
   activeFindGuest=wc;activeFindGuestId=wc?id:null;activeFindEpoch=epoch;findPanelActive=!!wc&&open===true;
   return id===null?open===false:!!wc&&typeof open==='boolean';
 });
+chromeHandle('guest:zoom',(_e,id,action)=>nativeZoom(ownedGuest(id),action));
 chromeHandle('guest:stop-find',(_e,id,epoch)=>{
   const wc=ownedGuest(id);if(!wc||!Number.isSafeInteger(epoch)||epoch<1)return false;
   const state=findStates.get(wc);if(state&&state.epoch!==epoch)return false;

@@ -16,12 +16,14 @@ function harness(fixture,config={}){
  const appPath='/synthetic-only',startup={paths:[],locks:0,ready:0,errors:[],exits:[],checks:0};
  Object.assign(app,{requestSingleInstanceLock:()=>{startup.locks++;return !config.secondInstance;},setAppUserModelId(){},setName(){},setPath(k,v){startup.paths.push([k,v]);},whenReady:()=>({then(fn){startup.ready++;fn();}}),getVersion:()=> 'qa',getPath:()=>appPath,quit(){},exit(code){startup.exits.push(code);}});
  class WC extends EventEmitter{
-  constructor(s=null,type='webview'){super();this.id=++wcSeq;this.finds=[];this.stops=[];this.sent=[];this.session=s;this.type=type;this.url='https://a.test/p';this.mainFrame={url:this.url};this.focus=true;this.destroyed=false;}
+  constructor(s=null,type='webview'){super();this.id=++wcSeq;this.finds=[];this.stops=[];this.sent=[];this.zoomMode='default';this.zoomFactor=1;this.zoomChanges=[];this.loadingMain=false;this.session=s;this.type=type;this.url='https://a.test/p';this.mainFrame={url:this.url};this.focus=true;this.destroyed=false;}
   setWindowOpenHandler(h){this.popup=h;} setWebRTCIPHandlingPolicy(v){this.webrtc=v;} getType(){return this.type;} getURL(){return this.url;}
   isDestroyed(){return this.destroyed;} isFocused(){return this.focus;} close(){this.destroyed=true;}
   send(...args){this.sent.push(args);}
   findInPage(query,opts){const id=this.finds.length+1;this.finds.push({query,opts,id});return id;}
   stopFindInPage(action){this.stops.push(action);}
+  getZoomMode(){return this.zoomMode;}getZoomFactor(){return this.zoomFactor;}isLoadingMainFrame(){return this.loadingMain;}
+  setZoomFactor(factor){this.zoomChanges.push(factor);if(!this.rejectZoom)this.zoomFactor=factor;}
  }
  class BW extends EventEmitter{
   constructor(options){super();this.options=options;this.webContents=new WC(null,'window');this.focus=true;this.visible=true;windows.push(this);}
@@ -50,7 +52,7 @@ function harness(fixture,config={}){
   const ev={blocked:false,preventDefault(){this.blocked=true;}},wp={preload:'bad',preloadURL:'bad',nodeIntegration:true,webSecurity:false,allowRunningInsecureContent:true},params={partition,src,allowpopups:true};
   chrome.emit('will-attach-webview',ev,wp,params);
   if(ev.blocked)return {ev,wp,params};
-  const wc=new WC(parts.get(partition));wc.hostWebContents=chrome;guests.push(wc);app.emit('web-contents-created',{},wc);chrome.emit('did-attach-webview',{},wc);
+  const wc=new WC(parts.get(partition));wc.zoomMode=wp.zoomMode;wc.zoomFactor=wp.zoomFactor;wc.hostWebContents=chrome;guests.push(wc);app.emit('web-contents-created',{},wc);chrome.emit('did-attach-webview',{},wc);
   return {ev,wp,params,wc,s:parts.get(partition)};
  }
  return {app,handlers,parts,guests,chrome,call,attach,native,win:windows[0],chromeFile,startFile,writes,startup};
@@ -228,4 +230,56 @@ test('reopen accelerator is issued only from focused visible active guest',()=>{
  const repeated=denyEvent();a.emit('before-input-event',repeated,{...key,isAutoRepeat:true});assert.equal(repeated.blocked,false);assert.equal(h.chrome.sent.length,0);
  h.win.focus=false;const blurred=denyEvent();a.emit('before-input-event',blurred,key);assert.equal(blurred.blocked,false);h.win.focus=true;
  const active=denyEvent();a.emit('before-input-event',active,key);assert.equal(active.blocked,true);assert.equal(h.chrome.sent[0][0],'cmd');assert.equal(h.chrome.sent[0][1],'reopen');
+});
+
+test('native zoom is owned active guest isolated mode only, bounded/reset and no persist',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');h.call('session:prepare','nova-incog-123456abcdef','incognito');
+ const env=h.call('env:create'),p='persist:ultra-'+env.id;h.call('session:prepare',p,'ultra');
+ const a=h.attach('persist:nova-main'),b=h.attach('persist:nova-main'),c=h.attach('nova-incog-123456abcdef'),d=h.attach(p),beforeWrites=h.writes.length;
+ for(const x of [a,b,c,d]){assert.equal(x.wp.zoomMode,'isolated');assert.equal(x.wp.zoomFactor,1);}
+ assert.throws(()=>h.handlers.get('guest:zoom')({sender:a.wc,senderFrame:a.wc.mainFrame},a.wc.id,'in'),/Непроверенный/);
+ assert.equal(h.call('guest:zoom',a.wc.id,'in'),null);
+ assert.equal(h.call('guest:active',a.wc.id,false,1),true);
+ assert.equal(h.call('guest:zoom',a.wc.id,'get'),100);
+ assert.equal(h.call('guest:zoom',a.wc.id,'in'),110);
+ assert.equal(h.call('guest:zoom',a.wc.id,'in'),125);
+ assert.equal(h.call('guest:zoom',b.wc.id,'in'),null);
+ assert.equal(h.call('guest:zoom',a.wc.id,9999),null);
+ for(const x of [b,c,d])assert.equal(x.wc.zoomFactor,1);
+ for(let i=0;i<20;i++)h.call('guest:zoom',a.wc.id,'in');
+ assert.equal(a.wc.zoomFactor,2);assert.equal(h.call('guest:zoom',a.wc.id,'in'),200);
+ for(let i=0;i<20;i++)h.call('guest:zoom',a.wc.id,'out');
+ assert.equal(a.wc.zoomFactor,.5);assert.equal(h.call('guest:zoom',a.wc.id,'out'),50);
+ assert.equal(h.call('guest:zoom',a.wc.id,'reset'),100);
+ const beforeUnsupported=a.wc.zoomChanges.length;
+ for(const outOfBounds of [.25,2.5,NaN,Infinity]){
+  a.wc.zoomFactor=outOfBounds;
+  for(const action of ['get','in','out','reset'])assert.equal(h.call('guest:zoom',a.wc.id,action),null);
+  assert.equal(a.wc.zoomChanges.length,beforeUnsupported);
+  assert.ok(Object.is(a.wc.zoomFactor,outOfBounds),'unsupported value is not changed');
+ }
+ a.wc.zoomFactor=1;
+ a.wc.zoomMode='default';const prior=a.wc.zoomChanges.length;
+ assert.equal(h.call('guest:zoom',a.wc.id,'in'),null);assert.equal(a.wc.zoomChanges.length,prior);
+ a.wc.zoomMode='isolated';a.wc.loadingMain=true;assert.equal(h.call('guest:zoom',a.wc.id,'in'),null);a.wc.loadingMain=false;
+ h.win.visible=false;assert.equal(h.call('guest:zoom',a.wc.id,'in'),null);h.win.visible=true;
+ h.win.focus=false;assert.equal(h.call('guest:zoom',a.wc.id,'in'),null);h.win.focus=true;
+ a.wc.hostWebContents=b.wc;assert.equal(h.call('guest:zoom',a.wc.id,'in'),null);a.wc.hostWebContents=h.chrome;
+ a.wc.rejectZoom=true;assert.equal(h.call('guest:zoom',a.wc.id,'in'),null);a.wc.rejectZoom=false;
+ assert.equal(h.call('guest:zoom',a.wc.id,'in'),110);
+ assert.equal(h.call('guest:active',c.wc.id,false,2),true);assert.equal(h.call('guest:zoom',c.wc.id,'out'),90);
+ assert.equal(a.wc.zoomFactor,1.1);assert.equal(b.wc.zoomFactor,1);assert.equal(d.wc.zoomFactor,1);
+ const replacement=h.attach('nova-incog-123456abcdef');assert.equal(replacement.wc.zoomFactor,1);
+ assert.equal(h.writes.length,beforeWrites);
+});
+test('zoom keyboard dispatch only for focused visible active guest, no arbitrary native action',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');
+ const a=h.attach('persist:nova-main').wc,b=h.attach('persist:nova-main').wc;
+ assert.equal(h.call('guest:active',a.id,false,1),true);
+ const key={type:'keyDown',key:'=',control:true};
+ const inactive=denyEvent();b.emit('before-input-event',inactive,key);assert.equal(inactive.blocked,false);assert.equal(h.chrome.sent.length,0);
+ for(const [k,command] of [['+','zoomin'],['=','zoomin'],['-','zoomout'],['0','zoomreset']]){
+  const event=denyEvent();a.emit('before-input-event',event,{...key,key:k});assert.equal(event.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],command);
+ }
+ assert.equal(a.zoomChanges.length,0); // renderer modal/selection guard still applies.
 });
