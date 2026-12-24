@@ -1,4 +1,4 @@
-name: Build Nova
+name: Build TimurBrowser
 
 on:
   push:
@@ -18,15 +18,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: npm install
+          node-version: 24
+      - run: npm ci
+      - run: npm test
       - run: npm run dist
       - uses: actions/upload-artifact@v4
         with:
-          name: Nova-Windows
+          name: TimurBrowser-Windows
           path: |
-            desktop/dist/Nova-Setup-*.exe
-            desktop/dist/Nova-Portable-*.exe
+            desktop/dist/TimurBrowser-Setup-*.exe
+            desktop/dist/TimurBrowser-Portable-*.exe
 
   android-apk:
     name: Android (.apk)
@@ -47,11 +48,11 @@ jobs:
       - name: Build release APK
         working-directory: android
         run: gradle assembleRelease --no-daemon
-      - run: mv android/app/build/outputs/apk/release/app-release.apk Nova.apk
+      - run: mv android/app/build/outputs/apk/release/app-release.apk TimurBrowser.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: Nova-Android
-          path: Nova.apk
+          name: TimurBrowser-Android
+          path: TimurBrowser.apk
 
   release:
     name: Публикация релиза (по тегу v*)

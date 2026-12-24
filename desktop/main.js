@@ -1,16 +1,29 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, session, safeStorage, dialog, Menu, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, session, safeStorage, dialog, Menu, clipboard, webContents } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
+const { webUrl, exactLocalPage, partitionMode, trustedChrome, sameHost, permissionOrigin, safeDownloadName, stripLegacyFingerprint } = require('./security');
 
+// Keep existing data identities (package name, appId and Electron partition
+// names). The visible name is TimurBrowser, not a new account/profile.
+app.setName('nova-browser');
+const legacyRoot = app.getPath('appData');
+const legacyDefault = path.join(legacyRoot, 'nova-browser');
+const legacyProduct = path.join(legacyRoot, 'Nova');
+// Some earlier electron-builder packages may have published productName as
+// the runtime name. Reuse an existing sole legacy product profile, otherwise
+// preserve the package-name default. Never move or merge either directory.
+const legacyData = fs.existsSync(legacyProduct) && !fs.existsSync(legacyDefault) ? legacyProduct : legacyDefault;
+fs.mkdirSync(legacyData, {recursive:true, mode:0o700});
+app.setPath('userData', legacyData);
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 app.setAppUserModelId('app.nova.browser');
 
 const START_URL = pathToFileURL(path.join(__dirname, 'renderer', 'start.html')).href;
-const START_DIR = START_URL.slice(0, START_URL.lastIndexOf('/') + 1);
-const PARTITION_RE = /^(persist:nova-main|persist:ultra-[0-9a-f]{12}|nova-incog-[0-9a-f]{12})$/;
+const CHROME_URL = pathToFileURL(path.join(__dirname, 'renderer', 'index.html')).href;
+const LOGO_URL = pathToFileURL(path.join(__dirname, 'renderer', 'logo.png')).href;
 const ENV_COLORS = ['#7c5cff', '#22d3ee', '#f59e0b', '#10b981', '#ef4444', '#ec4899', '#3b82f6', '#84cc16'];
 
 let win = null;
@@ -18,17 +31,36 @@ const send = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send
 
 /* ------------------------------ хранилище ------------------------------ */
 let data = { history: [], envs: [], envSeq: 0, pin: null, vault: { salt: null, items: [] } };
+let storageReadOnly = false;
 const dataFile = () => path.join(app.getPath('userData'), 'nova-data.json');
 function load() {
-  try { data = { ...data, ...JSON.parse(fs.readFileSync(dataFile(), 'utf8')) }; } catch { /* первый запуск */ }
-  if (!data.vault || !data.vault.salt) data.vault = { salt: crypto.randomBytes(16).toString('hex'), items: [] };
+  let loaded;
+  try { loaded = JSON.parse(fs.readFileSync(dataFile(), 'utf8')); }
+  catch (error) {
+    // Missing is an ordinary first launch. A corrupt/unreadable file must
+    // not be overwritten later by normal history/setting operations.
+    if (error?.code !== 'ENOENT') storageReadOnly = true;
+    return;
+  }
+  if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded) ||
+      !Array.isArray(loaded.history) || !Array.isArray(loaded.envs) ||
+      !loaded.vault || !Array.isArray(loaded.vault.items) ||
+      loaded.history.some(x=>!x||typeof x.url!=='string') ||
+      loaded.envs.some(x=>!x||typeof x.id!=='string'||!/^([0-9a-f]{12})$/.test(x.id)||typeof x.name!=='string') ||
+      loaded.vault.items.some(x=>!x||typeof x!=='object'||typeof x.pw!=='string')) {
+    storageReadOnly=true;return;
+  }
+  data = { ...data, ...loaded };
+  if (stripLegacyFingerprint(data) && !save()) storageReadOnly=true;
 }
 function save() {
+  if(storageReadOnly)return false;
   try {
     const tmp = dataFile() + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(data));
+    fs.writeFileSync(tmp, JSON.stringify(data), {mode:0o600});
     fs.renameSync(tmp, dataFile());
-  } catch (e) { console.error('save failed', e); }
+    return true;
+  } catch { storageReadOnly=true;console.error('save failed');return false; }
 }
 
 /* ------------------------- изоляция и защита сессий ------------------------- */
@@ -37,34 +69,63 @@ const TRACKERS = ['doubleclick.net', 'google-analytics.com', 'googletagmanager.c
   'taboola.com', 'outbrain.com', 'mc.yandex.ru', 'amplitude.com', 'segment.io', 'mixpanel.com', 'quantserve.com',
   'adsrvr.org', 'rubiconproject.com', 'pubmatic.com', 'openx.net', 'moatads.com'];
 const isTracker = (h) => TRACKERS.some((t) => h === t || h.endsWith('.' + t));
-const reg = (h) => h.split('.').slice(-2).join('.');
-const topHost = (wc) => { try { return new URL(wc.getURL()).hostname; } catch { return ''; } };
-const PERM_NAMES = { media: 'камеру или микрофон', geolocation: 'ваше местоположение', notifications: 'показывать уведомления', midi: 'MIDI-устройства' };
-const prepared = new Set();
+const PERM_NAMES = { geolocation: 'ваше местоположение', notifications: 'показывать уведомления', audio: 'микрофон', video: 'камеру' };
+const prepared = new Map();
+const retiring = new Set();
+const pendingGuestSessions = new WeakMap();
+const guestModes = new WeakMap();
+const permissionGrants = new WeakMap();
+let permissionPending = false;
+let downloadPending = false;
 let dlSeq = 0;
 
 function harden(partition, mode) {
+  if(retiring.has(partition))throw Error('Профиль закрывается');
   if (prepared.has(partition)) return;
-  prepared.add(partition);
+  if (partitionMode(partition) !== mode) throw Error('Несоответствие режима сессии');
+  prepared.set(partition, mode);
   const ses = session.fromPartition(partition);
   const strict = mode !== 'normal';
 
-  ses.setPermissionCheckHandler((wc, perm) => perm === 'fullscreen' || perm === 'clipboard-sanitized-write');
-  ses.setPermissionRequestHandler(async (wc, perm, cb, details) => {
-    if (['fullscreen', 'clipboard-sanitized-write', 'pointerLock'].includes(perm)) return cb(true);
-    if (!PERM_NAMES[perm]) return cb(false);
-    let host = '';
-    try { host = new URL(details.requestingUrl).host; } catch { /* ignore */ }
-    const { response } = await dialog.showMessageBox(win, {
-      type: 'question', buttons: ['Разрешить', 'Запретить'], defaultId: 1, cancelId: 1,
-      message: `${host} запрашивает доступ: ${PERM_NAMES[perm]}`
-    });
-    cb(response === 0);
+  // Permission grant lives only in this guest, on this exact committed
+  // HTTPS origin; navigation and destruction invalidate it.
+  ses.setPermissionCheckHandler((wc, perm, origin, details) => {
+    if (!wc || guestModes.get(wc) !== mode || details?.isMainFrame !== true || !win?.isFocused() || !wc.isFocused()) return false;
+    const canonical = permissionOrigin(wc.getURL(), details);
+    if (!canonical || canonical !== origin) return false;
+    if (perm === 'fullscreen' || perm === 'clipboard-sanitized-write') return !!win?.isFocused() && wc.isFocused();
+    const key = perm === 'media' ? details.mediaType : perm;
+    return !!PERM_NAMES[key] && permissionGrants.get(wc)?.has(canonical + ':' + key) === true;
   });
-
+  ses.setPermissionRequestHandler(async (wc, perm, cb, details) => {
+    if (!wc || guestModes.get(wc) !== mode || details?.isMainFrame !== true) return cb(false);
+    const origin = permissionOrigin(wc.getURL(), details);
+    if (!origin || !win?.isFocused() || !wc.isFocused()) return cb(false);
+    if (perm === 'fullscreen' || perm === 'clipboard-sanitized-write') return cb(true);
+    const types = perm === 'media' ? [...new Set(Array.isArray(details.mediaTypes) ? details.mediaTypes : [])] : [perm];
+    if (!types.length || types.some(type => !PERM_NAMES[type] || (perm === 'media' && !['audio','video'].includes(type))) || permissionPending) return cb(false);
+    const keys = types.map(type => origin + ':' + type);
+    const grants = permissionGrants.get(wc) || new Set();
+    permissionGrants.set(wc, grants);
+    if (keys.every(key => grants.has(key))) return cb(true);
+    permissionPending = true;
+    let allow = false;
+    try {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['Разрешить до перехода', 'Запретить'], defaultId: 1, cancelId: 1,
+        message: `${origin} запрашивает доступ: ${types.map(type => PERM_NAMES[type]).join(', ')}`
+      });
+      allow = response === 0 && !wc.isDestroyed() && !!win?.isFocused() && wc.isFocused() && permissionGrants.get(wc) === grants &&
+        permissionOrigin(wc.getURL(), details) === origin;
+      if (allow) keys.forEach(key => grants.add(key));
+    } catch { allow = false; } finally { permissionPending = false; }
+    try { cb(allow); } catch { /* document already destroyed */ }
+  });
+  ses.setDevicePermissionHandler(() => false);
+  ses.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   // Один обработчик на сессию: блок file://, трекеры (в приватных режимах)
   ses.webRequest.onBeforeRequest((d, cb) => {
-    if (d.url.startsWith('file:') && !d.url.startsWith(START_DIR)) return cb({ cancel: true });
+    if (d.url.startsWith('file:') && !exactLocalPage(d.url, START_URL) && !exactLocalPage(d.url, LOGO_URL)) return cb({ cancel: true });
     if (strict) {
       try { if (isTracker(new URL(d.url).hostname)) return cb({ cancel: true }); } catch { /* ignore */ }
     }
@@ -74,8 +135,8 @@ function harden(partition, mode) {
   if (strict) {
     // Сторонние cookie отключены: ни принимаем, ни отправляем
     const thirdParty = (d) => {
-      if (d.resourceType === 'mainFrame' || !d.webContents) return false;
-      try { return reg(new URL(d.url).hostname) !== reg(topHost(d.webContents)); } catch { return false; }
+      if (d.resourceType === 'mainFrame') return false;
+      return !d.webContents || d.webContents.isDestroyed() || !sameHost(d.url, d.webContents.getURL());
     };
     ses.webRequest.onHeadersReceived((d, cb) => {
       if (!thirdParty(d)) return cb({});
@@ -91,23 +152,30 @@ function harden(partition, mode) {
     });
   }
 
-  if (mode === 'ultra') {
-    // Ultra запоминает среду: сессионные cookie превращаем в постоянные (30 дней), чтобы входы пережили перезапуск
-    ses.cookies.on('changed', (_ev, c, cause, removed) => {
-      if (removed || !c.session || cause !== 'explicit') return;
-      const url = `${c.secure ? 'https' : 'http'}://${c.domain.replace(/^\./, '')}${c.path}`;
-      const ck = { url, name: c.name, value: c.value, path: c.path, secure: c.secure, httpOnly: c.httpOnly,
-        sameSite: c.sameSite, expirationDate: Date.now() / 1000 + 60 * 60 * 24 * 30 };
-      if (!c.hostOnly) ck.domain = c.domain;
-      ses.cookies.set(ck).catch(() => {});
-    });
-  }
-
-  ses.on('will-download', (_e, item) => {
+  // Never extend a website's session cookie expiry.
+  ses.on('will-download', (event, item, wc) => {
+    // Private downloads are not supported; normal downloads require a native
+    // file destination chosen by the user, from the focused guest only.
+    if (mode !== 'normal' || guestModes.get(wc) !== mode || !win?.isFocused() ||
+        !wc?.isFocused() || webUrl(wc.getURL())?.protocol !== 'https:' || webUrl(item.getURL())?.protocol !== 'https:' ||
+        (item.getURLChain?.() || []).some(url => webUrl(url)?.protocol !== 'https:') || downloadPending) {
+      event.preventDefault(); return;
+    }
+    downloadPending = true;
+    try {
+      const target = dialog.showSaveDialogSync(win, {
+        title: 'Сохранить файл · '+webUrl(item.getURL()).hostname, defaultPath: path.join(app.getPath('downloads'), safeDownloadName(item.getFilename()))
+      });
+      if (!target || wc.isDestroyed() || !win?.isFocused() || !wc.isFocused()) { event.preventDefault(); return; }
+      item.setSavePath(target);
+    } catch { event.preventDefault(); return; } finally { downloadPending = false; }
     const id = ++dlSeq;
     const push = (state) => send('download', { id, name: item.getFilename(), received: item.getReceivedBytes(), total: item.getTotalBytes(), state });
     push('progressing');
-    item.on('updated', (_ev, st) => push(st));
+    item.on('updated', (_ev, st) => {
+      if ((item.getURLChain?.() || []).some(url=>webUrl(url)?.protocol !== 'https:')) { item.cancel(); return; }
+      push(st);
+    });
     item.once('done', (_ev, st) => push(st));
   });
 }
@@ -115,11 +183,11 @@ function harden(partition, mode) {
 /* ------------------------------ окно ------------------------------ */
 function createWindow() {
   win = new BrowserWindow({
-    width: 1280, height: 800, minWidth: 820, minHeight: 540, show: false,
-    backgroundColor: '#0b0820', title: 'Nova',
+    width: 1280, height: 800, minWidth: 560, minHeight: 540, show: false,
+    backgroundColor: '#161d2a', title: 'TimurBrowser',
     icon: path.join(__dirname, 'assets', 'icon.png'),
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#0d0a24', symbolColor: '#cdbfff', height: 44 },
+    titleBarOverlay: { color: '#1e2736', symbolColor: '#e7eefb', height: 44 },
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -130,35 +198,58 @@ function createWindow() {
   win.once('ready-to-show', () => win.show());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.webContents.on('will-redirect', (e) => e.preventDefault());
+  win.webContents.on('will-frame-navigate', (e) => e.preventDefault());
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   win.webContents.on('will-attach-webview', (e, wp, params) => {
-    if (!PARTITION_RE.test(params.partition || '')) return e.preventDefault();
+    const partition = params.partition;
+    const mode = partitionMode(partition);
+    if (!mode || retiring.has(partition) || prepared.get(partition) !== mode ||
+        (mode === 'ultra' && !data.envs.some(x => partition === 'persist:ultra-' + x.id)) ||
+        (!webUrl(params.src) && !exactLocalPage(params.src, START_URL))) return e.preventDefault();
+    const guestSession=session.fromPartition(partition);
+    pendingGuestSessions.set(guestSession,(pendingGuestSessions.get(guestSession)||0)+1);
+    // Guest pages have no preload, no IPC bridge, no access to the vault.
+    delete wp.preload;
     delete wp.preloadURL;
-    wp.preload = path.join(__dirname, 'webview-preload.js');
-    wp.nodeIntegration = false; wp.nodeIntegrationInSubFrames = false;
+    wp.nodeIntegration = false; wp.nodeIntegrationInSubFrames = false; wp.nodeIntegrationInWorker = false;
     wp.contextIsolation = true; wp.sandbox = true; wp.webSecurity = true;
-    wp.allowRunningInsecureContent = false;
-    params.allowpopups = true;
+    wp.allowRunningInsecureContent = false; wp.webviewTag = false;
+    // Main process denies all real popup creation and only opens approved links.
+    delete params.allowpopups;
+
+  });
+  win.webContents.on('did-attach-webview', (_e, wc) => {
+    const ses=wc.session;
+    const pending=(pendingGuestSessions.get(ses)||1)-1;
+    if(pending>0)pendingGuestSessions.set(ses,pending);else pendingGuestSessions.delete(ses);
+    const entry=[...prepared.entries()].find(([partition])=>session.fromPartition(partition)===ses);
+    if(!entry||retiring.has(entry[0])){wc.close();return;}
+    guestModes.set(wc,entry[1]);
   });
 }
 
-const allowedUrl = (u) => /^https?:/i.test(u) || u.startsWith(START_URL) || u === 'about:blank';
+const allowedUrl = (u) => !!webUrl(u) || exactLocalPage(u, START_URL) || u === 'about:blank';
 
 app.on('web-contents-created', (_e, wc) => {
   if (wc.getType() !== 'webview') return;
   wc.setWebRTCIPHandlingPolicy('default_public_interface_only');
-  wc.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) send('open-tab', { wcId: wc.id, url });
-    return { action: 'deny' };
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  wc.on('did-start-navigation', (event, _url, isInPlace, isMainFrame) => {
+    if ((event.isMainFrame ?? isMainFrame) !== false && !(event.isSameDocument ?? isInPlace)) permissionGrants.delete(wc);
   });
-  const guard = (e, url) => { if (!allowedUrl(url)) e.preventDefault(); };
+  wc.on('destroyed', () => { permissionGrants.delete(wc); guestModes.delete(wc); });
+  wc.on('will-attach-webview', (event) => event.preventDefault());
+
+  const guard = (e, url) => { if (!allowedUrl(typeof url === 'string' ? url : e.url)) e.preventDefault(); };
   wc.on('will-navigate', guard);
   wc.on('will-redirect', guard);
+  wc.on('will-frame-navigate', guard);
   wc.on('context-menu', (_ev, p) => {
     const t = [];
     const nh = wc.navigationHistory;
-    if (p.linkURL) {
+    if (webUrl(p.linkURL) && guestModes.has(wc)) {
       t.push({ label: 'Открыть ссылку в новой вкладке', click: () => send('open-tab', { wcId: wc.id, url: p.linkURL }) },
         { label: 'Копировать адрес ссылки', click: () => clipboard.writeText(p.linkURL) }, { type: 'separator' });
     }
@@ -199,24 +290,53 @@ function buildMenu() {
 }
 
 /* ------------------------------ IPC ------------------------------ */
-ipcMain.handle('app:info', () => ({ startUrl: START_URL, version: app.getVersion(), platform: process.platform }));
+function chromeHandle(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!win || win.isDestroyed() || !trustedChrome(event.sender, event.senderFrame, win.webContents, CHROME_URL)) {
+      throw Error('Непроверенный источник команды');
+    }
+    return handler(event, ...args);
+  });
+}
 
-ipcMain.handle('session:prepare', (_e, partition, mode) => {
-  if (!PARTITION_RE.test(partition)) throw new Error('bad partition');
-  harden(partition, ['normal', 'incognito', 'ultra'].includes(mode) ? mode : 'ultra');
+chromeHandle('chrome:theme', (_event, theme) => {
+  if (!['light','dark'].includes(theme)) return false;
+  win.setTitleBarOverlay({color:theme==='light'?'#e8edf6':'#1e2736',symbolColor:theme==='light'?'#202b42':'#e7eefb',height:44});
+  return true;
+});
+chromeHandle('app:info', () => ({ startUrl: START_URL, version: app.getVersion(), platform: process.platform, storageReadOnly }));
+
+chromeHandle('session:prepare', (_e, partition, mode) => {
+  if (retiring.has(partition) || partitionMode(partition) !== mode || (mode === 'ultra' && !data.envs.some(x => partition === 'persist:ultra-' + x.id))) throw Error('Непроверенная сессия');
+  harden(partition, mode);
   return true;
 });
 
-ipcMain.handle('incog:reset', async (_e, partition) => {
-  if (!/^nova-incog-[0-9a-f]{12}$/.test(partition)) return false;
+function liveSession(ses){return (pendingGuestSessions.get(ses)||0)>0||webContents.getAllWebContents().some(wc=>!wc.isDestroyed()&&wc.session===ses);}
+async function waitSessionClosed(ses,timeout=2000){
+  const expires=Date.now()+timeout;
+  while(liveSession(ses)&&Date.now()<expires)await new Promise(r=>setTimeout(r,25));
+  return !liveSession(ses);
+}
+async function clearSession(ses){
+  await ses.clearStorageData();await ses.clearCache();await ses.clearAuthCache();await ses.clearHostResolverCache();
+}
+chromeHandle('incog:reset', async (_e, partition) => {
+  if (partitionMode(partition) !== 'incognito' || prepared.get(partition) !== 'incognito' || retiring.has(partition)) return false;
+  // Retire before any await. The old partition is never reused even if
+  // clearing fails, and pending guest attach is denied by the main process.
+  retiring.add(partition);
   const ses = session.fromPartition(partition);
-  await ses.clearStorageData(); await ses.clearCache(); await ses.clearHostResolverCache();
-  return true;
+  try {
+    if(!await waitSessionClosed(ses))return false;
+    await clearSession(ses);prepared.delete(partition);return true;
+  }catch{return false;}
 });
 
 /* Ultra-среды */
-ipcMain.handle('env:list', () => data.envs);
-ipcMain.handle('env:create', () => {
+chromeHandle('env:list', () => data.envs);
+chromeHandle('env:create', () => {
+  if(storageReadOnly)throw Error('Локальные данные доступны только для чтения');
   const nums = data.envs.map((e) => parseInt((e.name.match(/(\d+)$/) || [])[1], 10)).filter(Boolean);
   const env = {
     id: crypto.randomBytes(6).toString('hex'),
@@ -224,29 +344,35 @@ ipcMain.handle('env:create', () => {
     color: ENV_COLORS[data.envSeq++ % ENV_COLORS.length],
     created: Date.now(), last: Date.now()
   };
-  data.envs.push(env); save();
+  data.envs.push(env); if(!save()){data.envs.pop();throw Error('Не удалось сохранить профиль');}
   return env;
 });
-ipcMain.handle('env:rename', (_e, id, name) => {
+chromeHandle('env:rename', (_e, id, name) => { if(storageReadOnly)return false;
   const env = data.envs.find((x) => x.id === id);
   if (env && typeof name === 'string' && name.trim()) { env.name = name.trim().slice(0, 40); save(); }
   return env || null;
 });
-ipcMain.handle('env:touch', (_e, id) => { const env = data.envs.find((x) => x.id === id); if (env) { env.last = Date.now(); save(); } return true; });
-ipcMain.handle('env:remove', async (_e, id) => {
-  if (!/^[0-9a-f]{12}$/.test(id)) return false;
-  data.envs = data.envs.filter((x) => x.id !== id);
-  data.vault.items = data.vault.items.filter((x) => x.env !== id);
-  save();
-  const ses = session.fromPartition('persist:ultra-' + id);
-  await ses.clearStorageData(); await ses.clearCache(); await ses.clearAuthCache();
-  setTimeout(() => fs.rm(path.join(app.getPath('userData'), 'Partitions', 'ultra-' + id), { recursive: true, force: true }, () => {}), 2000);
-  return true;
+chromeHandle('env:touch', (_e, id) => { if(storageReadOnly)return false; const env = data.envs.find((x) => x.id === id); if (env) { env.last = Date.now(); save(); } return true; });
+chromeHandle('env:remove', async (_e, id) => {
+  if (storageReadOnly || typeof id !== 'string' || !/^[0-9a-f]{12}$/.test(id) || !data.envs.some(x => x.id === id)) return false;
+  const partition = 'persist:ultra-' + id;
+  if(retiring.has(partition))return false;
+  retiring.add(partition);
+  const ses = session.fromPartition(partition);
+  try {
+    if(!await waitSessionClosed(ses)){retiring.delete(partition);return false;}
+    await clearSession(ses);
+  } catch { retiring.delete(partition);return false; }
+  // Existing vault entries are independent of this cleanup; never silently
+  // delete them or recursively remove an open Chromium profile directory.
+  data.envs = data.envs.filter(x => x.id !== id);
+  prepared.delete(partition);
+  return save();
 });
 
 /* История (только обычный режим) */
-ipcMain.handle('history:add', (_e, url, title) => {
-  if (!/^https?:/i.test(url)) return false;
+chromeHandle('history:add', (_e, url, title) => { if(storageReadOnly)return false;
+  if (!webUrl(url)) return false;
   const h = data.history;
   if (h[0] && h[0].url === url) h[0].title = title || h[0].title;
   else h.unshift({ url, title: title || url, ts: Date.now() });
@@ -254,68 +380,48 @@ ipcMain.handle('history:add', (_e, url, title) => {
   save();
   return true;
 });
-ipcMain.handle('history:list', (_e, q) => {
+chromeHandle('history:list', (_e, q) => {
   const s = String(q || '').toLowerCase();
   return data.history.filter((x) => !s || x.url.toLowerCase().includes(s) || (x.title || '').toLowerCase().includes(s)).slice(0, 300);
 });
-ipcMain.handle('history:clear', () => { data.history = []; save(); return true; });
+chromeHandle('history:clear', () => { if(storageReadOnly)return false; data.history = []; save(); return true; });
 
 /* Менеджер паролей: шифрование через хранилище ОС (DPAPI на Windows), доступ по PIN */
-let unlockedUntil = 0;
-const unlocked = () => Date.now() < unlockedUntil;
+let unlockedUntil = 0, failedPins = 0, pinCooldown = 0;
+const unlocked = () => !storageReadOnly && Date.now() < unlockedUntil && safeStorage.isEncryptionAvailable() && (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text');
 const touchUnlock = () => { unlockedUntil = Date.now() + 10 * 60 * 1000; };
 const hashPin = (pin, salt) => crypto.scryptSync(String(pin), Buffer.from(salt, 'hex'), 32).toString('hex');
-const fp = (o, u, p) => crypto.createHmac('sha256', Buffer.from(data.vault.salt, 'hex')).update(`${o}\0${u}\0${p}`).digest('hex');
 const dec = (it) => safeStorage.decryptString(Buffer.from(it.pw, 'base64'));
-const okOrigin = (o) => /^https:\/\/[^/\s]+$/.test(o) || /^http:\/\/localhost(:\d+)?$/.test(o);
 
-ipcMain.handle('vault:status', () => ({ available: safeStorage.isEncryptionAvailable(), hasPin: !!data.pin, unlocked: unlocked() }));
-ipcMain.handle('vault:setPin', (_e, pin) => {
-  if (data.pin || String(pin).length < 4) return false;
+chromeHandle('vault:status', () => ({ available: !storageReadOnly && safeStorage.isEncryptionAvailable() && (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text'), hasPin: !!data.pin, unlocked: unlocked() }));
+chromeHandle('vault:setPin', (_e, pin) => { if(storageReadOnly)return false;
+  if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text') || data.pin || typeof pin !== 'string' || pin.length < 4 || pin.length > 128) return false;
   const salt = crypto.randomBytes(16).toString('hex');
   data.pin = { salt, hash: hashPin(pin, salt) }; save(); touchUnlock();
   return true;
 });
-ipcMain.handle('vault:unlock', (_e, pin) => {
-  if (!data.pin) return false;
+chromeHandle('vault:unlock', (_e, pin) => {
+  if (storageReadOnly || !data.pin || typeof pin !== 'string' || pin.length > 128 || Date.now() < pinCooldown) return false;
   const a = Buffer.from(hashPin(pin, data.pin.salt), 'hex'), b = Buffer.from(data.pin.hash, 'hex');
-  if (crypto.timingSafeEqual(a, b)) { touchUnlock(); return true; }
+  if (a.length === b.length && crypto.timingSafeEqual(a, b)) { failedPins = 0; touchUnlock(); return true; }
+  if (++failedPins >= 5) { pinCooldown = Date.now() + 60000; failedPins = 0; }
   return false;
 });
-ipcMain.handle('vault:lock', () => { unlockedUntil = 0; return true; });
-ipcMain.handle('vault:list', () => (unlocked() ? data.vault.items.map(({ id, origin, username, ts }) => ({ id, origin, username, ts })) : null));
-ipcMain.handle('vault:reveal', (_e, id) => {
+chromeHandle('vault:lock', () => { unlockedUntil = 0; return true; });
+chromeHandle('vault:list', () => (unlocked() ? data.vault.items.map(({ id, origin, username, ts }) => ({ id, origin, username, ts })) : null));
+chromeHandle('vault:reveal', (_e, id) => {
   if (!unlocked()) return null;
   const it = data.vault.items.find((x) => x.id === id);
   return it ? dec(it) : null;
 });
-ipcMain.handle('vault:check', (_e, o, u, p) => {
-  const same = data.vault.items.find((x) => x.origin === o && x.username === u);
-  if (!same) return 'new';
-  return same.fp === fp(o, u, p) ? 'same' : 'update';
-});
-ipcMain.handle('vault:save', (_e, o, u, p, env) => {
-  if (!unlocked() || !safeStorage.isEncryptionAvailable() || !okOrigin(o) || !p) return false;
-  const pw = safeStorage.encryptString(p).toString('base64');
-  const it = data.vault.items.find((x) => x.origin === o && x.username === u);
-  if (it) Object.assign(it, { pw, fp: fp(o, u, p), ts: Date.now() });
-  else data.vault.items.push({ id: crypto.randomBytes(6).toString('hex'), origin: o, username: u, pw, fp: fp(o, u, p), ts: Date.now(), env: env || null });
-  save(); touchUnlock();
-  return true;
-});
-ipcMain.handle('vault:find', (_e, o) => {
-  const items = data.vault.items.filter((x) => x.origin === o).sort((a, b) => b.ts - a.ts);
-  if (!items.length) return { count: 0 };
-  if (!unlocked()) return { count: items.length, locked: true };
-  return { count: items.length, item: { username: items[0].username, password: dec(items[0]) } };
-});
-ipcMain.handle('vault:remove', (_e, id) => {
+chromeHandle('vault:remove', (_e, id) => { if(storageReadOnly)return false;
   if (!unlocked()) return false;
   data.vault.items = data.vault.items.filter((x) => x.id !== id); save();
   return true;
 });
 
 /* ------------------------------ запуск ------------------------------ */
+app.on('certificate-error', (event, _wc, _url, _error, _cert, callback) => { event.preventDefault(); callback(false); });
 app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
 app.whenReady().then(() => {
   load(); buildMenu(); createWindow();

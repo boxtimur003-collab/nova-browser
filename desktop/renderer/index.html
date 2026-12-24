@@ -2,39 +2,46 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; script-src 'self'">
-<title>Nova</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TimurBrowser</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="app">
   <header id="titlebar">
-    <div class="brand"><img src="logo.png" alt=""><span>NOVA</span></div>
-    <div id="tabs" role="tablist"></div>
-    <button id="newtab" class="icon-btn" title="Новая вкладка (Ctrl+T)"></button>
-    <button id="newmenu" class="icon-btn small" title="Режимы"></button>
+    <div class="brand"><img src="logo.png" alt=""><span>TimurBrowser</span></div>
+    <div id="tabs" role="tablist" aria-label="Вкладки"></div>
+    <button id="newtab" class="icon-btn" title="Новая вкладка (Ctrl+T)" aria-label="Новая вкладка"></button>
+    <button id="newmenu" class="icon-btn small" title="Режимы вкладок" aria-label="Режимы вкладок" aria-haspopup="menu"></button>
+    <div class="drag-space" aria-hidden="true"></div>
   </header>
-  <aside id="side"></aside>
   <main id="main">
     <div id="toolbar">
-      <button id="back" class="icon-btn" title="Назад"></button>
-      <button id="fwd" class="icon-btn" title="Вперёд"></button>
-      <button id="reload" class="icon-btn" title="Обновить"></button>
+      <button id="back" class="icon-btn" title="Назад" aria-label="Назад"></button>
+      <button id="fwd" class="icon-btn" title="Вперёд" aria-label="Вперёд"></button>
+      <button id="reload" class="icon-btn" title="Обновить" aria-label="Обновить"></button>
+      <button id="homebtn" class="icon-btn desktop-home" title="Домашняя страница" aria-label="Домашняя страница"></button>
       <div id="addrbox">
-        <span id="badge" hidden></span>
-        <input id="addr" spellcheck="false" autocomplete="off" placeholder="Введите запрос или адрес сайта…">
+        <button id="siteinfo" class="icon-btn site-state" title="Сведения о странице" aria-label="Сведения о странице"></button>
+        <span id="site-label" aria-hidden="true"></span>
+        <input id="addr" spellcheck="false" autocomplete="off" placeholder="Поиск или адрес сайта" aria-label="Поиск или адрес сайта">
+        <button id="badge" hidden></button>
       </div>
-      <button id="keybtn" class="icon-btn" title="Менеджер паролей"></button>
+      <button id="downloadbtn" class="icon-btn" title="Загрузки" aria-label="Загрузки"></button>
+      <button id="keybtn" class="icon-btn optional" title="Сохранённые пароли" aria-label="Сохранённые пароли"></button>
+      <button id="mainmenu" class="icon-btn" title="Меню браузера" aria-label="Меню браузера" aria-haspopup="menu"></button>
     </div>
-    <div id="infobar" hidden></div>
+    <div id="infobar" hidden role="status"></div>
     <div id="content">
       <div id="views"></div>
-      <section id="panel" hidden></section>
+      <section id="panel" hidden aria-label="Панель браузера"></section>
     </div>
   </main>
+  <aside id="side" hidden aria-hidden="true"></aside>
 </div>
 <div id="overlay"></div>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
 </body>
 </html>
