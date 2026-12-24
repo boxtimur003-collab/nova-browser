@@ -30,8 +30,10 @@ contextBridge.exposeInMainWorld('nova', {
     unlock: (pin) => inv('vault:unlock', pin),
     lock: () => inv('vault:lock'),
     list: () => inv('vault:list'),
-    reveal: (id) => inv('vault:reveal', id),
-    remove: (id) => inv('vault:remove', id)
+    add: (origin,username,password,confirmed) => inv('vault:add',origin,username,password,confirmed),
+    edit: (id,revision,origin,username,password,confirmed) => inv('vault:edit',id,revision,origin,username,password,confirmed),
+    reveal: (id,revision) => inv('vault:reveal',id,revision),
+    remove: (id,revision,confirmed) => inv('vault:remove',id,revision,confirmed)
   },
   on: (ch, fn) => { if (ALLOWED.includes(ch)) ipcRenderer.on(ch, (_e, ...a) => fn(...a)); }
 });

@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, session, safeStorage, dialog, Menu, clipboard, webContents } = require('electron');
 const path = require('path');
 const crypto = require('crypto');
+const VaultFields = require('./renderer/vault-fields');
 const { ProfileStore, selectLegacyRoot, verifyLegacyRoot } = require('./state-store');
 const { pathToFileURL } = require('url');
 const { webUrl, exactLocalPage, partitionMode, trustedChrome, sameHost, permissionOrigin, safeDownloadName, stripLegacyFingerprint } = require('./security');
@@ -217,6 +218,7 @@ function createWindow() {
   });
   win.setMenuBarVisibility(false);
   win.on('blur',()=>{unlockedUntil=0;});
+  win.on('hide',()=>{unlockedUntil=0;});
   win.on('minimize',()=>{unlockedUntil=0;closeGuestFind(activeFindGuest);});
   win.once('ready-to-show', () => win.show());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -465,38 +467,92 @@ chromeHandle('history:list', (_e, q) => {
 });
 chromeHandle('history:clear', () => save({...data,history:[]}));
 
-/* Менеджер паролей: шифрование через хранилище ОС (DPAPI на Windows), доступ по PIN */
-let unlockedUntil = 0, failedPins = 0, pinCooldown = 0;
-const unlocked = () => !storageReadOnly && !!win?.isFocused() && Date.now() < unlockedUntil && safeStorage.isEncryptionAvailable() && (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text');
-const touchUnlock = () => { unlockedUntil = Date.now() + 10 * 60 * 1000; };
-const hashPin = (pin, salt) => crypto.scryptSync(String(pin), Buffer.from(salt, 'hex'), 32).toString('hex');
-const dec = (it) => safeStorage.decryptString(Buffer.from(it.pw, 'base64'));
-
-chromeHandle('vault:status', () => ({ available: !storageReadOnly && safeStorage.isEncryptionAvailable() && (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text'), hasPin: !!data.pin, unlocked: unlocked() }));
-chromeHandle('vault:setPin', (_e, pin) => { if(storageReadOnly)return false;
-  if (!win?.isFocused() || !safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text') || data.pin || typeof pin !== 'string' || pin.length < 4 || pin.length > 128) return false;
-  const salt = crypto.randomBytes(16).toString('hex');
+/* Менеджер паролей: только ручной ввод в доверенном chrome, ОС шифрует секрет. */
+let unlockedUntil = 0, failedPins = 0, pinCooldown = 0, vaultRevision=0;
+function vaultAvailable(){
+  try{return !storageReadOnly&&safeStorage.isEncryptionAvailable()&&(process.platform!=='linux'||safeStorage.getSelectedStorageBackend()!=='basic_text');}
+  catch{return false;}
+}
+const vaultWindow=()=>!!win&&!win.isDestroyed()&&win.isFocused()&&win.isVisible();
+const unlocked=()=>vaultAvailable()&&vaultWindow()&&Date.now()<unlockedUntil;
+const touchUnlock=()=>{unlockedUntil=Date.now()+10*60*1000;};
+const hashPin=(pin,salt)=>crypto.scryptSync(String(pin),Buffer.from(salt,'hex'),32).toString('hex');
+const failure=reason=>({ok:false,reason});
+// Legacy HTTP origins remain viewable, but never expose embedded credentials
+// or a legacy path/query in the list. Malformed entries remain preserved.
+const legacyOrigin=raw=>VaultFields.displayText(raw,VaultFields.LIMITS.origin)!==null?webUrl(raw)?.origin||null:null;
+const uniqueEntry=(id,revision)=>{
+  if(!VaultFields.validId(id)||revision!==vaultRevision)return null;
+  const matches=data.vault.items.filter(x=>x.id===id);
+  if(matches.length!==1)return null;
+  const entry=matches[0];
+  return legacyOrigin(entry.origin)!==null&&VaultFields.displayText(entry.username,1024)!==null?entry:null;
+};
+function manualVaultWrite(mode,id,revision,origin,username,password,confirmed){
+  if(confirmed!==true)return failure('confirmation');
+  if(!unlocked())return failure('locked');
+  const fields=VaultFields.validate(origin,username,password);if(!fields.ok)return fields;
+  try{
+    const old=mode==='edit'?uniqueEntry(id,revision):null;
+    if(mode==='edit'&&!old)return failure('stale');
+    if(mode==='add'&&data.vault.items.length>=VaultFields.LIMITS.entries)return failure('capacity');
+    const sameIdentity=old&&VaultFields.canonicalOrigin(old.origin)===fields.origin&&old.username===fields.username;
+    // Never auto-replace another record. An unchanged legacy identity is still
+    // editable by its unique ID, even if another old record happens to match.
+    if(!sameIdentity&&data.vault.items.some(x=>x!==old&&VaultFields.canonicalOrigin(x.origin)===fields.origin&&x.username===fields.username))return failure('duplicate');
+    if(!unlocked())return failure('locked');
+    let encrypted;
+    try{encrypted=safeStorage.encryptString(fields.password);}catch{return failure('encryption');}
+    if(!Buffer.isBuffer(encrypted)||!encrypted.length||encrypted.length>65536)return failure('encryption');
+    const pw=encrypted.toString('base64');
+    const newId=old?.id||crypto.randomBytes(16).toString('hex');
+    if(!old&&data.vault.items.some(x=>x.id===newId))return failure('storage');
+    const item={...(old||{}),id:newId,origin:fields.origin,username:fields.username,pw,ts:Date.now()};
+    const items=old?data.vault.items.map(x=>x===old?item:x):[...data.vault.items,item];
+    if(!unlocked())return failure('locked');
+    if(!save({...data,vault:{...data.vault,items}}))return failure('storage');
+    vaultRevision++;return {ok:true};
+  }finally{fields.password='';password='';} // Drop references; JS strings cannot be guaranteed zeroized.
+}
+chromeHandle('vault:status',()=>{
+  const ready=unlocked();return {available:vaultAvailable(),hasPin:!!data.pin,unlocked:ready,expiresAt:ready?unlockedUntil:0};
+});
+chromeHandle('vault:setPin',(_e,pin)=>{
+  if(!vaultAvailable()||!vaultWindow()||data.pin||typeof pin!=='string'||pin.length<4||pin.length>128)return false;
+  const salt=crypto.randomBytes(16).toString('hex');
   if(!save({...data,pin:{salt,hash:hashPin(pin,salt)}}))return false;
   touchUnlock();return true;
 });
-chromeHandle('vault:unlock', (_e, pin) => {
-  if (storageReadOnly || !win?.isFocused() || !data.pin || typeof pin !== 'string' || pin.length > 128 || Date.now() < pinCooldown) return false;
-  const a = Buffer.from(hashPin(pin, data.pin.salt), 'hex'), b = Buffer.from(data.pin.hash, 'hex');
-  if (a.length === b.length && crypto.timingSafeEqual(a, b)) { failedPins = 0; touchUnlock(); return true; }
-  if (++failedPins >= 5) { pinCooldown = Date.now() + 60000; failedPins = 0; }
+chromeHandle('vault:unlock',(_e,pin)=>{
+  if(!vaultAvailable()||!vaultWindow()||!data.pin||typeof pin!=='string'||pin.length>128||Date.now()<pinCooldown)return false;
+  const a=Buffer.from(hashPin(pin,data.pin.salt),'hex'),b=Buffer.from(data.pin.hash,'hex');
+  if(a.length===b.length&&crypto.timingSafeEqual(a,b)){failedPins=0;touchUnlock();return true;}
+  if(++failedPins>=5){pinCooldown=Date.now()+60000;failedPins=0;}
   return false;
 });
-chromeHandle('vault:lock', () => { unlockedUntil = 0; return true; });
-chromeHandle('vault:list', () => (unlocked() ? data.vault.items.map(({ id, origin, username, ts }) => ({ id, origin, username, ts })) : null));
-chromeHandle('vault:reveal', (_e, id) => {
-  if (!unlocked()) return null;
-  const it = data.vault.items.find((x) => x.id === id);
-  return it ? dec(it) : null;
+chromeHandle('vault:lock',()=>{unlockedUntil=0;return true;});
+chromeHandle('vault:list',()=>{
+  if(!unlocked())return null;
+  const counts=new Map();
+  for(const entry of data.vault.items)if(VaultFields.validId(entry.id))counts.set(entry.id,(counts.get(entry.id)||0)+1);
+  return data.vault.items.map(entry=>{
+    const origin=legacyOrigin(entry.origin),username=VaultFields.displayText(entry.username,1024);
+    const modifiable=counts.get(entry.id)===1&&origin!==null&&username!==null;
+    return {id:modifiable?entry.id:null,origin:origin||'',username:username||'',ts:Number.isSafeInteger(entry.ts)?entry.ts:0,revision:vaultRevision,modifiable};
+  });
 });
-chromeHandle('vault:remove', (_e, id) => { if(storageReadOnly)return false;
-  if (!unlocked()) return false;
-  if(!data.vault.items.some(x=>x.id===id))return false;
-  return save({...data,vault:{...data.vault,items:data.vault.items.filter(x=>x.id!==id)}});
+chromeHandle('vault:add',(_e,origin,username,password,confirmed)=>manualVaultWrite('add',null,null,origin,username,password,confirmed));
+chromeHandle('vault:edit',(_e,id,revision,origin,username,password,confirmed)=>manualVaultWrite('edit',id,revision,origin,username,password,confirmed));
+chromeHandle('vault:reveal',(_e,id,revision)=>{
+  if(!unlocked())return null;
+  const it=uniqueEntry(id,revision);if(!it)return null;
+  try{return safeStorage.decryptString(Buffer.from(it.pw,'base64'));}catch{return null;}
+});
+chromeHandle('vault:remove',(_e,id,revision,confirmed)=>{
+  if(confirmed!==true||!unlocked())return false;
+  const old=uniqueEntry(id,revision);if(!old)return false;
+  if(!save({...data,vault:{...data.vault,items:data.vault.items.filter(x=>x!==old)}}))return false;
+  vaultRevision++;return true;
 });
 
 /* ------------------------------ запуск ------------------------------ */

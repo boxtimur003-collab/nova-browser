@@ -24,6 +24,7 @@ const I = {
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
   warning: '<path d="M12 3 2 20h20L12 3zM12 9v5M12 17h.01"/>',
+  edit: '<path d="M4 20l4.8-1 11-11a1.8 1.8 0 0 0 0-2.6l-1.6-1.6a1.8 1.8 0 0 0-2.6 0l-11 11L4 20zM14 6l4 4"/>',
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>'
 };
 const svg = (n, s = 18) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${I[n]}</svg>`;
@@ -98,8 +99,8 @@ function toast(msg) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 2600);
 }
 
-let activeModal=null, vaultEpoch=0;
-function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отмена', danger = false, sensitive = false, expires = 0 }) {
+let activeModal=null,vaultEpoch=0,vaultExpiryTimer=null;
+function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отмена', danger = false, safeDefault=false, sensitive = false, expires = 0 }) {
   return new Promise((res) => {
     // Resolve the previous modal rather than leaving its awaited action pending.
     reopenContextEpoch++;closeFind(false);activeModal?.close(null);
@@ -110,7 +111,10 @@ function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отме�
     if(text)m.setAttribute('aria-describedby','modal-description');
     const inputs = fields.map((f) => {
       const i = h('input', 'field'); i.type = f.type || 'text'; i.placeholder = f.placeholder || ''; i.value = f.value || '';
-      i.setAttribute('aria-label',f.label||f.placeholder||title);i.autocomplete = 'off'; m.appendChild(i); return i;
+      i.setAttribute('aria-label',f.label||f.placeholder||title);i.autocomplete='off';
+      if(Number.isSafeInteger(f.maxLength)&&f.maxLength>0)i.maxLength=f.maxLength;
+      if(sensitive){i.autocapitalize='off';i.spellcheck=false;}
+      if(f.label){const label=h('label','modal-field-label');label.textContent=f.label;label.appendChild(i);m.appendChild(label);}else m.appendChild(i);return i;
     });
     const act = h('div', 'actions'), c = h('button', 'btn'), k = h('button', 'btn ' + (danger ? 'danger' : 'primary'));
     c.textContent = cancel;k.textContent = ok;
@@ -137,7 +141,7 @@ function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отме�
       }
     };
     // Never prime an irreversible action with the default Enter key.
-    (danger&&cancel?c:inputs[0]||k).focus();
+    ((danger||safeDefault)&&cancel?c:inputs[0]||k).focus();
   });
 }
 
@@ -497,31 +501,97 @@ function persist() {
 }
 
 /* ============ пароли ============ */
-async function ensureUnlocked() {
-  const epoch=vaultEpoch;
-  const stillHere=()=>epoch===vaultEpoch&&S.panel==='vault'&&!document.hidden&&document.hasFocus();
-  const finishUnlock=async(ok)=>{if(!stillHere()){await nova.vault.lock();return false;}return ok;};
-  const st = await nova.vault.status();if(!stillHere())return false;
-  if (!st.available) { toast('Защищённое хранилище системы недоступно'); return false; }
-  if (st.unlocked) return true;
-  if (!st.hasPin) {
-    const r = await modal({ title: 'Создайте PIN', text: 'PIN ограничивает доступ в интерфейсе. Минимум 4 символа.', sensitive:true, fields: [{ type: 'password', placeholder: 'PIN' }, { type: 'password', placeholder: 'Повторите PIN' }], ok: 'Создать' });
-    if (!r) return false;
-    if (r[0] !== r[1] || r[0].length < 4) { toast('PIN не совпал или короче 4 символов'); return false; }
-    if(!stillHere())return false;return finishUnlock(await nova.vault.setPin(r[0]));
+function clearVaultExpiry(){clearTimeout(vaultExpiryTimer);vaultExpiryTimer=null;}
+const vaultStillHere=(epoch,box=null)=>epoch===vaultEpoch&&S.panel==='vault'&&!document.hidden&&document.hasFocus()&&(!box||box.isConnected);
+async function lockVaultView(){
+  const epoch=++vaultEpoch;clearVaultExpiry();if(activeModal?.sensitive)activeModal.close(null);
+  if(S.panel==='vault')$('#panel').replaceChildren();
+  await Promise.resolve(nova.vault.lock()).catch(()=>false);
+  if(vaultStillHere(epoch))rerender();
+}
+function armVaultExpiry(status,epoch,box){
+  clearVaultExpiry();
+  if(!Number.isFinite(status.expiresAt)||status.expiresAt<=0)return;
+  vaultExpiryTimer=setTimeout(()=>{if(vaultStillHere(epoch,box))void lockVaultView();},Math.max(1,status.expiresAt-Date.now()));
+}
+async function ensureUnlocked(){
+  const epoch=vaultEpoch,stillHere=()=>vaultStillHere(epoch);
+  const finishUnlock=async(ok)=>{if(!stillHere()){await Promise.resolve(nova.vault.lock()).catch(()=>false);return false;}return ok;};
+  const st=await Promise.resolve(nova.vault.status()).catch(()=>null);if(!stillHere())return false;
+  if(!st?.available){toast('Защищённое хранилище системы недоступно');return false;}
+  if(st.unlocked)return true;
+  if(!st.hasPin){
+    const r=await modal({title:'Создайте PIN',text:'PIN ограничивает доступ в интерфейсе. Минимум 4 символа.',sensitive:true,fields:[{type:'password',placeholder:'PIN'},{type:'password',placeholder:'Повторите PIN'}],ok:'Создать'});
+    if(!r)return false;
+    try{
+      if(r[0]!==r[1]||r[0].length<4||r[0].length>128){toast('PIN должен совпадать и содержать от 4 до 128 символов');return false;}
+      if(!stillHere())return false;
+      return finishUnlock(await Promise.resolve(nova.vault.setPin(r[0])).catch(()=>false));
+    }finally{r.fill('');}
   }
-  for (let i = 0; i < 3; i++) {
-    const r = await modal({ title: 'Введите PIN', sensitive:true, fields: [{ type: 'password', placeholder: 'PIN' }], ok: 'Разблокировать' });
-    if (!r) return false;
-    if(!stillHere())return false;if(await finishUnlock(await nova.vault.unlock(r[0])))return true;if(!stillHere())return false;
+  for(let i=0;i<3;i++){
+    const r=await modal({title:'Введите PIN',sensitive:true,fields:[{type:'password',placeholder:'PIN'}],ok:'Разблокировать'});
+    if(!r)return false;
+    try{
+      if(!stillHere())return false;
+      if(await finishUnlock(await Promise.resolve(nova.vault.unlock(r[0])).catch(()=>false)))return true;
+      if(!stillHere())return false;
+    }finally{r.fill('');}
     toast('Неверный PIN');
   }
   return false;
 }
+const vaultMessages={
+  origin:'Укажите HTTPS-адрес сайта без пути, параметров и логина, например https://example.com.',
+  username:'Имя пользователя слишком длинное или содержит недопустимые символы.',
+  password:'Введите пароль от 1 до 1024 символов без переноса строки.',
+  duplicate:'Такая запись уже существует. Выберите её в списке и нажмите «Редактировать».',
+  stale:'Список записей изменился. Откройте запись заново.',
+  locked:'Хранилище заблокировано. Разблокируйте его снова.',
+  capacity:'Достигнут предел новых записей. Существующие пароли сохранены.',
+  encryption:'Не удалось зашифровать пароль. Запись не изменена.',
+  storage:'Не удалось сохранить изменение. Исходная запись не изменена.',
+  confirmation:'Сохранение не подтверждено.'
+};
+async function manualPassword(box,item=null){
+  const epoch=vaultEpoch,stillHere=()=>vaultStillHere(epoch,box);
+  if(!stillHere())return;
+  const F=TimurVaultFields,editing=!!item;
+  // Editing pre-fills only non-secret identity; the new password must be
+  // typed/pasted by the user. We never decrypt the old secret for an edit.
+  const values=await modal({
+    title:editing?'Редактировать пароль':'Добавить пароль',
+    text:'Ручная запись в локальное хранилище ОС. Автосохранение и автозаполнение сайтов выключены. Пароль: до 1024 символов.',
+    sensitive:true,expires:120000,ok:'Продолжить',
+    fields:[
+      {label:'Сайт (HTTPS)',placeholder:'https://example.com',value:editing?F.canonicalOrigin(item.origin)||'':''},
+      {label:'Имя пользователя (если есть)',placeholder:'Имя пользователя',value:editing&&F.validUsername(item.username)?item.username:''},
+      {label:editing?'Новый пароль':'Пароль',type:'password',placeholder:editing?'Введите новый пароль':'Введите пароль'}
+    ]
+  });
+  if(!values)return;
+  let fields;
+  try{if(!stillHere())return;fields=F.validate(values[0],values[1],values[2]);}
+  finally{values.fill('');}
+  if(!fields?.ok){if(fields)toast(vaultMessages[fields.reason]||'Проверьте данные');return;}
+  try{
+    const confirmed=await modal({title:editing?'Заменить запись?':'Добавить запись?',
+      text:'Сайт: '+fields.origin+'\nПользователь: '+(fields.username?'«'+fields.username+'»':'без имени')+'\nПароль не отображается. '+(editing?'Старая зашифрованная запись будет заменена только после успешного сохранения.':'Пароль будет сохранён только локально.'),
+      ok:editing?'Заменить':'Добавить',danger:editing,safeDefault:true,sensitive:true,expires:30000});
+    if(!confirmed||!stillHere())return;
+    let result=null;
+    try{result=await(editing?
+      nova.vault.edit(item.id,item.revision,fields.origin,fields.username,fields.password,true):
+      nova.vault.add(fields.origin,fields.username,fields.password,true));}catch{/* Generic visible error; never log secret input. */}
+    if(!stillHere())return;
+    if(result?.ok){toast(editing?'Запись изменена':'Пароль сохранён');rerender();}
+    else{toast(vaultMessages[result?.reason]||'Не удалось сохранить пароль');if(result?.reason==='stale'||result?.reason==='locked')rerender();}
+  }finally{fields.password='';}
+}
 
 /* ============ панели ============ */
 const panels = {};
-function closePanel(){if(S.panel==='vault'){vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);void nova.vault.lock().catch(()=>{});}S.panel=null;$('#panel').hidden=true;markSide();}
+function closePanel(){if(S.panel==='vault'){vaultEpoch++;clearVaultExpiry();if(activeModal?.sensitive)activeModal.close(null);$('#panel').replaceChildren();void Promise.resolve(nova.vault.lock()).catch(()=>{});}S.panel=null;$('#panel').hidden=true;markSide();}
 function panelHeader(title){return '<div class="panel-head"><h2>'+esc(title)+'</h2><button class="icon-btn panel-close" aria-label="Закрыть панель" title="Закрыть">'+svg('close',18)+'</button></div>';}
 function showPanel(name) {
   const p = $('#panel');if(!panels[name])return;
@@ -593,31 +663,49 @@ panels.envs = async (p) => {
   }
 };
 
-panels.vault = async (p) => {
-  const epoch=vaultEpoch,st=await nova.vault.status();if(epoch!==vaultEpoch||S.panel!=='vault')return;
-  p.innerHTML = panelHeader('Сохранённые пароли')+'<p class="sub">Существующие записи сохранены. Автосохранение и автозаполнение отключены до внедрения безопасного выбора вкладки и профиля. PIN ограничивает доступ в интерфейсе; шифрование зависит от хранилища ОС.</p><div id="vb"></div>';
-  const b = $('#vb', p);
-  if (!st.available) { b.innerHTML = '<p class="sub">Защищённое хранилище системы недоступно на этом устройстве.</p>'; return; }
-  if (!st.unlocked) {
-    const btn = h('button', 'btn primary'); btn.textContent = st.hasPin ? 'Разблокировать' : 'Создать PIN';
-    btn.onclick = async () => { if (await ensureUnlocked()) rerender(); }; b.appendChild(btn); return;
+panels.vault=async(p)=>{
+  const epoch=vaultEpoch;const st=await Promise.resolve(nova.vault.status()).catch(()=>null);
+  if(epoch!==vaultEpoch||S.panel!=='vault')return;
+  clearVaultExpiry();
+  p.innerHTML=panelHeader('Сохранённые пароли')+'<p class="sub">Добавляйте пароли вручную. Они шифруются хранилищем ОС; PIN ограничивает доступ в интерфейсе. Автосохранение и автозаполнение выключены.</p><div id="vb"></div>';
+  const b=$('#vb',p);
+  if(!st?.available){b.innerHTML='<p class="sub">Защищённое хранилище системы недоступно на этом устройстве.</p>';return;}
+  if(!st.unlocked){
+    const btn=h('button','btn primary');btn.textContent=st.hasPin?'Разблокировать':'Создать PIN';
+    btn.onclick=async()=>{if(await ensureUnlocked())rerender();};b.appendChild(btn);return;
   }
-  const lock = h('button', 'btn'); lock.textContent = 'Заблокировать'; lock.style.marginBottom = '12px';
-  lock.onclick = async () => { vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);await nova.vault.lock();rerender(); }; b.appendChild(lock);
-  const items = (await nova.vault.list()) || [];if(epoch!==vaultEpoch||S.panel!=='vault'||!b.isConnected)return;
-  if (!items.length) b.appendChild(h('p', 'sub', 'Сохранённых паролей нет.'));
-  for (const it of items) {
-    const r = h('div', 'row', `<div class="grow"><div class="t1">${esc(host(it.origin))}</div><div class="t2">${esc(it.username || 'без имени')}</div></div>`);
-    const a = h('div', 'actions');
-    const sb = h('button', 'btn', 'Показать');
-    sb.onclick = async () => {
-      const epoch=vaultEpoch;const pw=await nova.vault.reveal(it.id);
-      if(pw==null||epoch!==vaultEpoch||S.panel!=='vault'||document.hidden||!document.hasFocus())return;
-      modal({title:host(it.origin),text:`${it.username||''}\n${pw}`,ok:'Закрыть',cancel:'',sensitive:true,expires:15000});
+  armVaultExpiry(st,epoch,b);
+  const toolbar=h('div','actions vault-toolbar'),add=h('button','btn primary','Добавить пароль'),lock=h('button','btn','Заблокировать');
+  add.onclick=()=>void manualPassword(b);lock.onclick=()=>void lockVaultView();toolbar.append(add,lock);b.appendChild(toolbar);
+  const items=await Promise.resolve(nova.vault.list()).catch(()=>null);
+  if(epoch!==vaultEpoch||S.panel!=='vault'||!b.isConnected)return;
+  if(!Array.isArray(items)){void lockVaultView();return;}
+  if(!items.length)b.appendChild(h('p','sub','Сохранённых паролей нет.'));
+  for(const it of items){
+    const r=h('div','row'),grow=h('div','grow'),site=h('div','t1'),user=h('div','t2');
+    site.textContent=it.origin?host(it.origin):'Старая запись без сведений';site.title=it.origin||'';
+    user.textContent=it.username||'без имени';user.title=it.username||'';grow.append(site,user);r.appendChild(grow);
+    if(!it.modifiable){const note=h('span','sub','Сохранена');note.title='Старые сведения не позволяют однозначно выбрать запись. Данные не изменены.';r.appendChild(note);b.appendChild(r);continue;}
+    const a=h('div','actions');
+    const sb=h('button','btn','Показать');
+    sb.onclick=async()=>{
+      const current=vaultEpoch;let pw=await Promise.resolve(nova.vault.reveal(it.id,it.revision)).catch(()=>null);
+      try{
+        if(!vaultStillHere(current,b))return;
+        if(typeof pw!=='string'){toast('Не удалось показать пароль. Разблокируйте хранилище снова.');return;}
+        await modal({title:host(it.origin),text:(it.username||'без имени')+'\n'+pw,ok:'Закрыть',cancel:'',sensitive:true,expires:15000});
+      }finally{pw=null;}
     };
-    const db = h('button', 'icon-btn', svg('trash', 16)); db.title = 'Удалить';
-    db.onclick = async () => { if (await modal({ title: 'Удалить пароль?', ok: 'Удалить', danger: true })) { if(await nova.vault.remove(it.id))rerender();else toast('Не удалось сохранить изменение'); } };
-    a.append(sb, db); r.appendChild(a); b.appendChild(r);
+    const eb=h('button','icon-btn',svg('edit',16));eb.title='Редактировать';eb.setAttribute('aria-label','Редактировать пароль для '+host(it.origin));eb.onclick=()=>void manualPassword(b,it);
+    const db=h('button','icon-btn',svg('trash',16));db.title='Удалить';db.setAttribute('aria-label','Удалить пароль для '+host(it.origin));
+    db.onclick=async()=>{
+      const current=vaultEpoch;
+      if(!await modal({title:'Удалить пароль?',text:'Сайт: '+it.origin+'\nПользователь: '+(it.username||'без имени'),ok:'Удалить',danger:true,sensitive:true,expires:30000})||!vaultStillHere(current,b))return;
+      const ok=await Promise.resolve(nova.vault.remove(it.id,it.revision,true)).catch(()=>false);
+      if(!vaultStillHere(current,b))return;
+      if(ok)rerender();else toast('Не удалось подтвердить удаление. Запись не изменена.');
+    };
+    a.append(sb,eb,db);r.appendChild(a);b.appendChild(r);
   }
 };
 
@@ -732,7 +820,7 @@ async function init() {
   nova.on('cmd', cmd);
   nova.on('find:result',receiveFind);
   nova.on('find:closed',result=>{if(F.open&&result?.wcId===F.tab?.wcId&&result.epoch===F.epoch)closeFind(result.restore===true);});
-  nova.on('storage:error',()=>{S.info.storageReadOnly=true;toast('Не удалось подтвердить сохранение локальных данных. Запись отключена.');});
+  nova.on('storage:error',()=>{S.info.storageReadOnly=true;if(S.panel==='vault')closePanel();toast('Не удалось подтвердить сохранение локальных данных. Запись отключена.');});
   nova.on('open-tab', ({ wcId, url }) => {
     if(activeModal)return;
     url = safeWebUrl(url);
