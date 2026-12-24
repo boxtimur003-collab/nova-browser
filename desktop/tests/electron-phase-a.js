@@ -1,6 +1,6 @@
 'use strict';
 // Native Electron QA only; synthetic fresh profile and loopback HTTP, no user data.
-const {app,BrowserWindow,webContents}=require('electron');
+const {app,BrowserWindow,webContents,ipcMain}=require('electron');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http');
 let stage='GUARD',done=false,watchdog;
@@ -21,6 +21,26 @@ const qaRoot=fs.mkdtempSync(path.join(parent,'timurbrowser-phase-a-'));
 assert.equal(path.dirname(qaRoot).toLowerCase(),parent.toLowerCase());
 assert.equal(fs.realpathSync.native(qaRoot).toLowerCase(),path.join(fs.realpathSync.native(parent),path.basename(qaRoot)).toLowerCase());
 mark('SYNTHETIC_ROOT');
+// Observe the exact handler's result and native events, without changing its
+// arguments, ownership/focus checks or result. No query, URL or IDs logged.
+let diagBudget=64,findDiag=false;
+function diag(code){if(diagBudget-->0)output('PHASE_A_DIAG_'+code);}
+function observeIpc(channel,out){
+ if(!findDiag)return;
+ if(channel==='guest:active')diag(out===true?'IPC_ACTIVE_ACCEPTED':'IPC_ACTIVE_DENIED');
+ else if(channel==='guest:find')diag(Number.isSafeInteger(out)&&out>0?'IPC_FIND_ACCEPTED':'IPC_FIND_DENIED');
+}
+const register=ipcMain.handle.bind(ipcMain);
+ipcMain.handle=(channel,handler)=>{
+ if(channel!=='guest:active'&&channel!=='guest:find')return register(channel,handler);
+ return register(channel,(event,...args)=>{
+  try{
+   const out=handler(event,...args);
+   if(out&&typeof out.then==='function')return out.then(v=>{observeIpc(channel,v);return v;},e=>{if(findDiag)diag(channel==='guest:active'?'IPC_ACTIVE_REJECTED':'IPC_FIND_REJECTED');throw e;});
+   observeIpc(channel,out);return out;
+  }catch(e){if(findDiag)diag(channel==='guest:active'?'IPC_ACTIVE_REJECTED':'IPC_FIND_REJECTED');throw e;}
+ });
+};
 app.setPath('appData',qaRoot);
 app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('host-resolver-rules','MAP * ~NOTFOUND, EXCLUDE 127.0.0.1');
@@ -55,14 +75,43 @@ async function run(){
  }
  const visible=id=>ui(`!document.querySelector(${JSON.stringify(id)}).hidden`);
  const count=()=>ui("document.querySelector('#find-count').textContent");
+ async function snapshot(){
+  diag(win.isVisible()?'WINDOW_VISIBLE':'WINDOW_NOT_VISIBLE');
+  diag(win.isFocused()?'WINDOW_FOCUSED':'WINDOW_NOT_FOCUSED');
+  const id=await ui("document.querySelector('webview.active')?.getWebContentsId()");
+  const g=Number.isSafeInteger(id)?webContents.fromId(id):null;
+  if(g&&!g.isDestroyed()){diag(g.getType()==='webview'?'GUEST_TYPE_VALID':'GUEST_TYPE_INVALID');diag(g.hostWebContents===win.webContents?'GUEST_HOST_MATCH':'GUEST_HOST_MISMATCH');}else diag('GUEST_UNAVAILABLE');
+  const v=await ui("(()=>{const t=cur(),count=document.querySelector('#find-count').textContent;return {ready:t?.ready===true,pending:t?.mainPending===true,failed:t?.failed===true,idValid:Number.isSafeInteger(t?.wcId)&&t.wcId>0,panel:!document.querySelector('#find-panel').hidden,inputFocused:document.activeElement===document.querySelector('#find-input'),status:count==='Поиск…'?'BUSY':count==='Поиск недоступен'?'UNAVAILABLE':count==='Нет совпадений'?'NO_MATCH':count.includes(' из ')?'COUNT':'OTHER'}})()");
+  diag(v.ready?'RENDERER_GUEST_READY':'RENDERER_GUEST_NOT_READY');
+  diag(v.pending?'RENDERER_PENDING':'RENDERER_NOT_PENDING');
+  diag(v.failed?'RENDERER_FAILED':'RENDERER_NOT_FAILED');
+  diag(v.idValid?'RENDERER_GUEST_ID_VALID':'RENDERER_GUEST_ID_INVALID');
+  diag(v.panel?'FIND_PANEL_VISIBLE':'FIND_PANEL_HIDDEN');
+  diag(v.inputFocused?'FIND_INPUT_FOCUSED':'FIND_INPUT_NOT_FOCUSED');
+  if(['BUSY','UNAVAILABLE','NO_MATCH','COUNT','OTHER'].includes(v.status))diag('FIND_STATUS_'+v.status);
+ }
+ async function safeSnapshot(){try{await snapshot();}catch{diag('SNAPSHOT_UNAVAILABLE');}}
+ async function checked(fn){
+  try{return await fn();}
+  catch(e){await safeSnapshot();throw e;}
+ }
  const find=async label=>{await ui("document.querySelector('#mainmenu').click();[...document.querySelectorAll('.menu button')].find(x=>x.textContent.trim()==='Найти на странице').click()");await until(()=>visible('#find-panel'),label);};
  const query=async(q,expected)=>{await ui(`{const f=document.querySelector('#find-input');f.focus();f.value=${JSON.stringify(q)};f.dispatchEvent(new Event('input',{bubbles:true}));}`);await until(async()=>await count()===expected,'native count '+expected);};
  mark('REAL_WINDOW_AND_GUEST');await go(base+'/page');const wc=await guest();await until(()=>!wc.isLoading()&&wc.getURL()===base+'/page','committed page');
- mark('NATIVE_FIND_MENU');await find('Find menu');
- await query('SYNTHETIC_FIND_TOKEN','1 из 3');
- await ui("document.querySelector('#find-next').click()");await until(async()=>await count()==='2 из 3','native next');
- await ui("document.querySelector('#find-prev').click()");await until(async()=>await count()==='1 из 3','native previous');
- await query('TOKEN_NOT_PRESENT','Нет совпадений');
+ findDiag=true;
+ wc.on('found-in-page',(_event,result)=>{
+  if(!findDiag)return;
+  if(result?.finalUpdate!==true){diag('NATIVE_RESULT_PARTIAL');return;}
+  if(!Number.isSafeInteger(result.matches)||result.matches<0){diag('NATIVE_RESULT_INVALID_MATCHES');return;}
+  if(result.matches===0){diag('NATIVE_RESULT_FINAL_ZERO');return;}
+  diag(Number.isSafeInteger(result.activeMatchOrdinal)&&result.activeMatchOrdinal>=1&&result.activeMatchOrdinal<=result.matches?'NATIVE_RESULT_FINAL_ORDINAL_VALID':'NATIVE_RESULT_FINAL_ORDINAL_INVALID');
+ });
+ mark('FIND_MENU_VISIBILITY');await checked(()=>find('Find menu'));await safeSnapshot();
+ mark('FIND_FIRST_NATIVE_RESULT');await checked(()=>query('SYNTHETIC_FIND_TOKEN','1 из 3'));await safeSnapshot();
+ mark('FIND_NEXT_NATIVE_RESULT');await checked(async()=>{await ui("document.querySelector('#find-next').click()");await until(async()=>await count()==='2 из 3','native next')});
+ mark('FIND_PREV_NATIVE_RESULT');await checked(async()=>{await ui("document.querySelector('#find-prev').click()");await until(async()=>await count()==='1 из 3','native previous')});
+ mark('FIND_NO_MATCH_NATIVE_RESULT');await checked(()=>query('TOKEN_NOT_PRESENT','Нет совпадений'));
+ findDiag=false;
  await ui("document.querySelector('#find-close').click()");await until(async()=>!await visible('#find-panel'),'close');
  assert.equal(await ui("document.querySelector('#find-input').value"),'');
  assert.equal(await ui("Object.values(localStorage).some(x=>x.includes('TOKEN_NOT_PRESENT')||x.includes('SYNTHETIC_FIND_TOKEN'))"),false);
