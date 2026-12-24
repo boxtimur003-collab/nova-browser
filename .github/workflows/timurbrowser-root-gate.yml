@@ -1,0 +1,45 @@
+# QA-only exact root/startup fixture. Do not push without separate root approval.
+name: TimurBrowser P0 native root gate (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-v5-root-gate-dec24']
+permissions:
+  contents: read
+jobs:
+  native-root:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-v5-root-gate-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 14
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact P0 product parent and two fixture additions
+        shell: pwsh
+        run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1'){throw 'Disposable exact Windows first attempt only'}
+          if((git rev-parse 'HEAD^1') -ne '307cea83cc90a5cba3a223f41ef16a83b7cc356d' -or (git rev-parse 'HEAD^1^{tree}') -ne 'c9f752dd300b7d78766098d2f4b6d0e5916ebf40'){throw 'Product proof mismatch'}
+          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
+          $allowed=@(@('.github/workflows/timurbrowser-root-gate.yml','desktop/tests/root-gate/native-root-gate.js') | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          node --check tests/root-gate/native-root-gate.js
+          if($LASTEXITCODE -ne 0){throw 'Root fixture syntax'}
+      - run: npm ci
+      - run: npm test
+      - name: Run actual synthetic startup cases (no installer, no network/CA)
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          foreach($case in @('fresh','default','legacy-nova','both','junction-default','junction-legacy','dangling-legacy','junction-default-with-legacy')){
+            $env:TIMUR_ROOT_GATE_CASE=$case
+            Write-Output "ROOT_GATE_CASE_START=$case"
+            & '.\node_modules\.bin\electron.cmd' 'tests/root-gate/native-root-gate.js'
+            if($LASTEXITCODE -ne 0){throw 'Exact isolated synthetic root gate failed; no retry'}
+          }
