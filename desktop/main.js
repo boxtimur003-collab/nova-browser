@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, session, safeStorage, dialog, Menu, clipboard, webContents } = require('electron');
 const path = require('path');
 const crypto = require('crypto');
+const { palettes: THEMES, has: hasTheme } = require('./renderer/themes');
 const { ProfileStore, selectLegacyRoot, verifyLegacyRoot } = require('./state-store');
 const { pathToFileURL } = require('url');
 const { webUrl, exactLocalPage, partitionMode, trustedChrome, sameHost, permissionOrigin, safeDownloadName, stripLegacyFingerprint } = require('./security');
@@ -375,8 +376,8 @@ function chromeHandle(channel, handler) {
 }
 
 chromeHandle('chrome:theme', (_event, theme) => {
-  if (!['light','dark'].includes(theme)) return false;
-  win.setTitleBarOverlay({color:theme==='light'?'#e8edf6':'#1e2736',symbolColor:theme==='light'?'#202b42':'#e7eefb',height:44});
+  if(!hasTheme(theme))return false;
+  const p=THEMES[theme];win.setTitleBarOverlay({color:p.colors.bg2,symbolColor:p.colors.txt,height:44});
   return true;
 });
 chromeHandle('app:info', () => ({ startUrl: START_URL, version: app.getVersion(), platform: process.platform, storageReadOnly }));

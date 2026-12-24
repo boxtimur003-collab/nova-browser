@@ -41,9 +41,10 @@ let storedCfg={};
 try { storedCfg=JSON.parse(localStorage.getItem('nova.cfg')||'{}'); } catch { /* restore defaults */ }
 const cfg=Object.assign({engine:'google',ultraNewEnv:true,theme:'dark'},storedCfg);
 if(!ENG[cfg.engine])cfg.engine='google';
-if(!['dark','light','system'].includes(cfg.theme))cfg.theme='dark';
-const applyTheme=()=>{const theme=cfg.theme==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):cfg.theme;document.documentElement.dataset.theme=theme;nova.theme?.(theme).catch(()=>{});};
-applyTheme();matchMedia('(prefers-color-scheme:light)').addEventListener('change',()=>{if(cfg.theme==='system')applyTheme();});
+cfg.theme=TimurThemes.preference(cfg.theme);
+const systemLight=matchMedia('(prefers-color-scheme:light)');
+const applyTheme=()=>{const theme=TimurThemes.resolved(cfg.theme,systemLight.matches);TimurThemes.apply(document.documentElement,theme);void Promise.resolve(nova.theme?.(theme)).catch(()=>{});};
+applyTheme();systemLight.addEventListener('change',()=>{if(cfg.theme==='system'){applyTheme();if(S.info)refreshLocalStarts();}});
 const saveCfg = () => localStorage.setItem('nova.cfg', JSON.stringify(cfg));
 
 const MAX_TABS=24,MAX_CLOSED_TABS=10;
@@ -439,7 +440,10 @@ function renderTabs() {
       box.appendChild(e);
     }
     const selected=t.id===S.active,title=t.failed?'Ошибка загрузки':t.title||(isStart(t.url)?'Новая вкладка':t.url||'Загрузка…');
-    e.className='tab '+t.mode+(selected?' active':'');if(t.mode==='ultra'&&/^#[0-9a-f]{6}$/i.test(t.env?.color||''))e.style.setProperty('--tc',t.env.color);
+    e.className='tab '+t.mode+(selected?' active':'');
+    // Keep typed mode labels legible on every palette. The independent
+    // workspace color remains an identifying dot in its list.
+    e.style.removeProperty('--tc');
     e.setAttribute('aria-selected',String(selected));e.tabIndex=selected?0:-1;
     e.title=(t.mode==='ultra'?'Ultra · '+t.env.name:t.mode==='incognito'?'Инкогнито':'')+' '+title;
     const icon=t.failed?svg('warning',16):t.loading?'<div class="spin"></div>':svg(t.mode==='normal'?'globe':t.mode==='ultra'?'bolt':'mask',16);
@@ -476,7 +480,7 @@ function updateBadge(t) {
   b.hidden = !t || t.mode === 'normal'; b.classList.remove('clickable');
   if (b.hidden) return;
   if (t.mode === 'incognito') { b.textContent = 'Инкогнито'; b.style.setProperty('--bc', 'var(--incog)'); b.title = 'Локальная временная сессия; не скрывает сетевую активность'; }
-  else { b.textContent = 'Ultra · ' + t.env.name; b.style.setProperty('--bc', t.env.color); b.title = 'Изолированная среда. Нажмите, чтобы открыть список сред'; b.classList.add('clickable'); }
+  else { b.textContent = 'Ultra · ' + t.env.name; b.style.setProperty('--bc','var(--ultra)'); b.title = 'Изолированная среда. Нажмите, чтобы открыть список сред'; b.classList.add('clickable'); }
 }
 
 function updateNav() {
@@ -534,7 +538,7 @@ function nativeHistory(t,kind){
 }
 function reloadCurrent(){const t=cur();if(t?.failed){retryFailed();return;}if(!t?.ready)return;const u=nativeTarget(t.committedUrl);if(!u)return;if(F.tab===t)closeFind(false);TimurNavigation.begin(t,u,true);redrawNavigation(t);try{t.wv.reload();}catch{TimurNavigation.cancel(t);redrawNavigation(t);}}
 function refreshLocalStarts(){
-  for(const t of S.tabs)if(t.ready&&!t.loading&&!t.failed&&isStart(t.url)&&isStart(t.committedUrl))navigateTab(t,startUrl(t.mode));
+  for(const t of S.tabs)if(t.ready&&!t.loading&&!t.mainPending&&!t.failed&&isStart(t.url)&&isStart(t.committedUrl))navigateTab(t,startUrl(t.mode));
 }
 function navigateOrNew(u) {
   const t = cur();
@@ -679,10 +683,38 @@ panels.vault = async (p) => {
   }
 };
 
+function themeSample(id){
+  const sample=h('span','theme-sample');sample.setAttribute('aria-hidden','true');
+  TimurThemes.apply(sample,id);
+  const title=h('span','theme-sample-title'),dot=h('i'),tab=h('i'),body=h('span','theme-sample-body'),line=h('i'),accent=h('i');
+  title.append(dot,tab);body.append(line,accent);sample.append(title,body);
+  return sample;
+}
+function renderThemePicker(p){
+  const grid=$('#theme-grid',p),status=$('#theme-status',p);
+  for(const opt of TimurThemes.options){
+    const card=h('label','theme-card'),radio=h('input','theme-radio');
+    radio.type='radio';radio.name='browser-theme';radio.value=opt.id;radio.checked=cfg.theme===opt.id;
+    radio.setAttribute('aria-label',opt.label);
+    const preview=h('span','theme-preview');
+    if(opt.id==='system')preview.append(themeSample('dark'),themeSample('light'));
+    else preview.append(themeSample(opt.id));
+    const name=h('span','theme-name');name.textContent=opt.label;
+    const mark=h('span','theme-mark');mark.innerHTML='<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 8 3 3 7-7"/></svg>';
+    card.append(radio,preview,name,mark);grid.appendChild(card);
+    radio.onchange=()=>{
+      if(!radio.checked)return;
+      const previous=cfg.theme,next=TimurThemes.preference(radio.value);
+      if(next===previous)return;
+      cfg.theme=next;
+      try{saveCfg();}catch{cfg.theme=previous;const prior=[...grid.querySelectorAll('input')].find(x=>x.value===previous);if(prior)prior.checked=true;toast('Не удалось сохранить оформление');return;}
+      applyTheme();refreshLocalStarts();status.textContent='Выбрана тема: '+opt.label;
+    };
+  }
+}
 panels.settings = (p) => {
   p.innerHTML = `${panelHeader('Настройки')}<p class="sub">TimurBrowser ${esc(S.info.version)}</p>
-    <h3>Внешний вид</h3><label for="theme">Тема браузера</label>
-    <select class="field" id="theme" style="margin-top:6px">${[['system','Как в системе'],['dark','Тёмная'],['light','Светлая']].map(([k,v])=>`<option value="${k}"${cfg.theme===k?' selected':''}>${v}</option>`).join('')}</select>
+    <h3>Внешний вид</h3><fieldset id="theme" class="theme-picker"><legend>Тема браузера</legend><p class="sub theme-note">Спокойные цвета интерфейса и новой вкладки. Сами сайты не перекрашиваются.</p><div id="theme-grid" class="theme-grid"></div><span id="theme-status" class="visually-hidden" role="status" aria-live="polite"></span></fieldset>
     ${S.sessionReadOnly?'<h3>Восстановление вкладок</h3><p class="sub">Исходная сессия не перезаписывается автоматически.</p><button class="btn" id="session-replace">Сохранить текущие вкладки вместо старых</button>':''}
     <h3>Поиск и профили</h3>
     <label for="se">Поисковая система</label>
@@ -690,7 +722,7 @@ panels.settings = (p) => {
     <label class="chk"><input type="checkbox" id="une"${cfg.ultraNewEnv ? ' checked' : ''}><span>Ссылки из вкладки Ultra открывать в новой изолированной среде. Касается явно выбранных ссылок. Сайтовые всплывающие окна временно заблокированы; вход через них может не работать.</span></label>
     <p class="sub">Горячие клавиши: Ctrl+T новая вкладка, Ctrl+Shift+N инкогнито, Ctrl+Shift+U Ultra, Ctrl+W закрыть, Ctrl+Shift+T вернуть закрытую обычную вкладку, Ctrl+L адрес, Ctrl+F поиск на странице, Ctrl+плюс, Ctrl+минус и Ctrl+0 масштаб вкладки, F12 инструменты.</p>`;
   const recovery=$('#session-replace',p);if(recovery)recovery.onclick=async()=>{if(!await modal({title:'Заменить старую сессию?',text:'Список старых вкладок будет заменён текущими. Данные сайтов, история и пароли не очищаются.',ok:'Заменить',danger:true}))return;S.sessionReadOnly=false;if(persist())toast('Текущая сессия сохранена');rerender();};
-  $('#theme',p).onchange=e=>{cfg.theme=e.target.value;applyTheme();saveCfg();refreshLocalStarts();};
+  renderThemePicker(p);
   $('#se', p).onchange = (e) => { cfg.engine = e.target.value; saveCfg();refreshLocalStarts(); };
   $('#une', p).onchange = (e) => { cfg.ultraNewEnv = e.target.checked; saveCfg(); };
 };

@@ -27,6 +27,7 @@ function harness(fixture,config={}){
  }
  class BW extends EventEmitter{
   constructor(options){super();this.options=options;this.webContents=new WC(null,'window');this.focus=true;this.visible=true;windows.push(this);}
+  setTitleBarOverlay(value){this.overlay=value;}
   setMenuBarVisibility(){} loadFile(f){this.webContents.url=pathToFileURL(f).href;this.webContents.mainFrame.url=this.webContents.url;}
   isDestroyed(){return false;}isFocused(){return this.focus;}isVisible(){return this.visible;}
   static getAllWindows(){return windows;}
@@ -43,7 +44,7 @@ function harness(fixture,config={}){
   Menu:{setApplicationMenu(){},buildFromTemplate:()=>({popup(){}})},clipboard:{},webContents:{getAllWebContents:()=>guests,fromId:id=>guests.find(x=>x.id===id)}};
  const writes=[];const fakeFs={existsSync(){return false;},mkdirSync(){}};
  class FakeStore{read(){return fixture===undefined?undefined:JSON.parse(fixture);}checkExpected(){if(native.failExpected)throw Error('fixture changed');}write(v){if(native.failWrite)throw Error('fixture write failed');writes.push(JSON.stringify(v));}}
- const req=id=>id==='electron'?electron:id==='fs'?fakeFs:id==='./state-store'?{ProfileStore:FakeStore,selectLegacyRoot:()=>{if(config.badRoot)throw Error('fixture redirect');return {root:appPath,rootId:{}};},verifyLegacyRoot:()=>{startup.checks++;if(config.failCheck===startup.checks)throw Error('fixture changed');return true;}}:id==='./security'?require('../security'):require(id);
+ const req=id=>id==='electron'?electron:id==='fs'?fakeFs:id==='./state-store'?{ProfileStore:FakeStore,selectLegacyRoot:()=>{if(config.badRoot)throw Error('fixture redirect');return {root:appPath,rootId:{}};},verifyLegacyRoot:()=>{startup.checks++;if(config.failCheck===startup.checks)throw Error('fixture changed');return true;}}:id==='./security'?require('../security'):id==='./renderer/themes'?require('../renderer/themes'):require(id);
  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,'../main.js'),'utf8'),{require:req,__dirname:path.resolve(__dirname,'..'),console,Buffer,URL,setTimeout,clearTimeout,process:{platform:'win32'}},{filename:'main.js'});
  if(!windows.length)return {app,handlers,windows,startup,writes};
  const chrome=windows[0].webContents,evt={sender:chrome,senderFrame:chrome.mainFrame};
@@ -282,4 +283,14 @@ test('zoom keyboard dispatch only for focused visible active guest, no arbitrary
   const event=denyEvent();a.emit('before-input-event',event,{...key,key:k});assert.equal(event.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],command);
  }
  assert.equal(a.zoomChanges.length,0); // renderer modal/selection guard still applies.
+});
+
+test('theme IPC accepts only static approved palette IDs and uses matching chrome title colors',()=>{
+ const h=harness(),{palettes}=require('../renderer/themes');
+ for(const [id,p] of Object.entries(palettes)){
+  assert.equal(h.call('chrome:theme',id),true);assert.equal(h.win.overlay.color,p.colors.bg2);assert.equal(h.win.overlay.symbolColor,p.colors.txt);assert.equal(h.win.overlay.height,44);
+ }
+ for(const invalid of ['system','__proto__','constructor','#ff0000','url(https://fixture.test)',{},null])assert.equal(h.call('chrome:theme',invalid),false);
+ assert.throws(()=>h.handlers.get('chrome:theme')({sender:{},senderFrame:h.chrome.mainFrame},'dark'),/Непроверенный/);
+ assert.equal(h.writes.length,0);
 });
