@@ -2,10 +2,11 @@
 // Мост между интерфейсом браузера (renderer) и главным процессом.
 const { contextBridge, ipcRenderer } = require('electron');
 const inv = (c, ...a) => ipcRenderer.invoke(c, ...a);
-const ALLOWED = ['open-tab', 'cmd', 'download'];
+const ALLOWED = ['open-tab', 'cmd', 'download', 'storage:error'];
 
 contextBridge.exposeInMainWorld('nova', {
   info: () => inv('app:info'),
+  theme: (value) => inv('chrome:theme', value),
   prepare: (partition, mode) => inv('session:prepare', partition, mode),
   incogReset: (partition) => inv('incog:reset', partition),
   envs: {
@@ -27,9 +28,6 @@ contextBridge.exposeInMainWorld('nova', {
     lock: () => inv('vault:lock'),
     list: () => inv('vault:list'),
     reveal: (id) => inv('vault:reveal', id),
-    check: (o, u, p) => inv('vault:check', o, u, p),
-    save: (o, u, p, env) => inv('vault:save', o, u, p, env),
-    find: (o) => inv('vault:find', o),
     remove: (id) => inv('vault:remove', id)
   },
   on: (ch, fn) => { if (ALLOWED.includes(ch)) ipcRenderer.on(ch, (_e, ...a) => fn(...a)); }

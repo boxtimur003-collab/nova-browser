@@ -29,60 +29,107 @@ input::placeholder{color:var(--dim)}
 .tile{position:relative;width:88px;height:88px;border-radius:18px;background:var(--glass);border:1px solid rgba(160,130,255,.22);color:var(--dim);font:inherit;font-size:12px;text-decoration:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;cursor:pointer}
 .tile:hover,.tile:focus-visible{border-color:var(--acc);color:var(--txt);outline:0}
 .tile svg{width:34px;height:34px}
-.tile .x{position:absolute;top:2px;right:4px;border:0;background:none;color:var(--dim);font-size:16px;cursor:pointer;display:none;padding:2px 4px}
-.tile:hover .x{display:block}
+.tile span{max-width:100%;padding:0 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile-wrap{position:relative}
+.tile-wrap .x{position:absolute;top:2px;right:2px;width:28px;height:28px;border:1px solid #53617b77;border-radius:8px;background:var(--glass);color:var(--txt);font-size:18px;line-height:1;cursor:pointer;opacity:0;pointer-events:none;padding:0;display:grid;place-items:center}
+.tile-wrap:hover .x,.tile-wrap:focus-within .x,.tile-wrap .x:focus-visible{opacity:1;pointer-events:auto}
+.tile-wrap .x:hover{border-color:var(--acc)}
+.tile:focus-visible,.x:focus-visible,.add-actions button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+@media (hover:none),(pointer:coarse){.tiles{align-items:flex-start}.tile-wrap{display:flex;flex-direction:column;align-items:flex-end}.tile-wrap .x{position:static;width:36px;height:36px;margin-top:3px;opacity:1;pointer-events:auto}}
 .letter{width:34px;height:34px;border-radius:50%;background:var(--acc);color:#fff;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:600}
 #add{display:none;margin-top:16px;width:min(420px,100%)}
 #add.on{display:block}
+.add-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
+.add-actions button{border:1px solid #53617b77;border-radius:9px;background:var(--glass);color:var(--txt);font:inherit;font-size:13px;min-height:36px;padding:7px 12px;cursor:pointer}
+.add-actions button[type=submit]{border-color:var(--acc)}
+.add-actions button:hover{border-color:var(--acc)}
+#status{max-width:min(420px,100%);margin:10px 0 0;color:var(--dim);font-size:13px;line-height:1.45;text-align:center;overflow-wrap:anywhere}
+#status:empty{margin:0}
+button:disabled{opacity:.55;cursor:default}
+
+:root{--bg:#141a26;--acc:#a7b5ff;--txt:#edf3ff;--dim:#a8b5c9;--glass:#242f41}
+:root[data-theme=light]{color-scheme:light;--bg:#f4f6fb;--acc:#4b61b8;--txt:#202b42;--dim:#53617b;--glass:#fff}
+html,body{height:auto;min-height:100%;margin:0;box-sizing:border-box}
+body{min-height:100vh;background:radial-gradient(ellipse at 70% 8%,#687bdc18 0%,transparent 55%),var(--bg);padding:24px;justify-content:center}
+.logo{width:80px;height:80px;object-fit:contain;filter:none}
+h1{font-size:clamp(28px,5vw,43px);font-weight:650;letter-spacing:-.7px;padding:0;margin:13px 0 7px}
+.tag{font-size:14px;max-width:510px;line-height:1.55;margin-bottom:25px}
+.box{height:54px;border-radius:12px;border-color:#53617b77;background:var(--glass);box-shadow:0 6px 20px #0001}
+.box svg{stroke:var(--dim)}
+.tiles{gap:12px;margin-top:27px}
+.tile{width:88px;height:79px;border-radius:12px;background:var(--glass);border-color:#53617b55;color:var(--txt)}
+.tile svg{width:28px;height:28px}
+@media(max-width:420px){body{padding:18px}.logo{width:62px;height:62px}.tiles{gap:8px}.tile{width:77px;height:72px}.box{height:48px}}
+@media(max-height:500px){body{justify-content:flex-start;padding-top:18px}.logo{width:62px;height:62px}.tag{margin-bottom:14px}.tiles{margin-top:16px}}
 </style>
 </head>
 <body>
 <img class="logo" src="logo.png" alt="">
-<h1>NOVA</h1>
+<h1>TimurBrowser</h1>
 <p class="tag" id="tag"></p>
 <form id="f"><div class="box">
  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#cdbfff" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
- <input id="q" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Введите запрос или адрес сайта…" autofocus>
+ <input id="q" aria-label="Поиск или адрес сайта" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Введите запрос или адрес сайта…" autofocus>
 </div></form>
 <div class="tiles" id="tiles"></div>
-<form id="add"><div class="box"><input id="u" placeholder="Адрес сайта, например example.com" autocomplete="off"></div></form>
+<form id="add"><div class="box"><input id="u" aria-label="Адрес сайта для ярлыка" placeholder="Адрес сайта, например example.com" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="8192"></div><div class="add-actions"><button id="cancel-add" type="button">Отмена</button><button type="submit">Сохранить</button></div></form>
+<p id="status" role="status" aria-live="polite"></p>
 <script>
 (function(){
-var q=new URLSearchParams(location.search),mode=q.get('mode')||'normal',se=q.get('se')||'google';
+var q=new URLSearchParams(location.search),mode=q.get('mode')||'normal',se=q.get('se')||'google';document.documentElement.dataset.theme=q.get('theme')==='light'?'light':'dark';
 document.body.className=mode;
-var tags={normal:'Быстрый. Приватный. Твой.',incognito:'Инкогнито: без следов после сеанса',ultra:'Ultra Incognito: у каждой вкладки своя среда'};
+var tags={normal:'Ваше пространство для просмотра',incognito:'Инкогнито · временный локальный профиль',ultra:'Ultra · отдельный профиль для сайтов'};
 document.getElementById('tag').textContent=tags[mode]||tags.normal;
 var ENG={google:'https://www.google.com/search?q=',ddg:'https://duckduckgo.com/?q=',yandex:'https://yandex.ru/search/?text=',bing:'https://www.bing.com/search?q='};
+function safeAddress(raw){
+ if(typeof raw!=='string'||raw.length>8192||raw.includes('\\')||/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(raw))return null;
+ try{var u=new URL(raw);return /^https?:$/.test(u.protocol)&&u.hostname&&!u.username&&!u.password?u:null}catch(e){return null}
+}
+function addressWithoutScheme(t){
+ if(/^https?:\/\//i.test(t))return safeAddress(t);
+ if(/^[a-z][a-z0-9+.-]*:/i.test(t)&&!/^localhost:\d+/i.test(t)&&!(/^[\w.-]+\.[\w.-]+:\d+/i.test(t)))return null;
+ if(/[\s\\]/.test(t)||/^[/?#]/.test(t))return null;
+ return safeAddress('https://'+t)
+}
+var status=document.getElementById('status');function tell(message){status.textContent=message||''}
 function toUrl(t){t=t.trim();if(!t)return null;
- if(/^https?:\/\//i.test(t))return t;
- if(!/\s/.test(t)&&/^[\w-]+(\.[\w-]+)+(:\d+)?([\/?#].*)?$/.test(t))return 'https://'+t;
- return (ENG[se]||ENG.google)+encodeURIComponent(t)}
-document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();var u=toUrl(document.getElementById('q').value);if(u)location.href=u});
+ if(/^https?:\/\//i.test(t)){var u=safeAddress(t);return u&&u.href}
+ var uri=/^[a-z][a-z0-9+.-]*:/i.test(t),local=/^localhost(:\d+)?([/?#].*)?$/i.test(t),domain=!/\s/.test(t)&&/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#].*)?$/.test(t);
+ if(local){var u=safeAddress('http://'+t);return u&&u.href}
+ if(domain){var u=addressWithoutScheme(t);return u&&u.href}
+ if(uri)return null;
+ return (Object.prototype.hasOwnProperty.call(ENG,se)?ENG[se]:ENG.google)+encodeURIComponent(t)}
+document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();var text=document.getElementById('q').value.trim(),u=toUrl(text);if(u){tell('');location.href=u}else if(text)tell('Введите допустимый адрес сайта или запрос.')});
 var DEF=[
  {n:'YouTube',u:'https://www.youtube.com',i:'<svg viewBox="0 0 36 36"><rect x="2" y="7" width="32" height="22" rx="7" fill="#f00"/><path d="M15 13l8 5-8 5z" fill="#fff"/></svg>'},
  {n:'Discord',u:'https://discord.com',i:'<svg viewBox="0 0 36 36"><rect x="3" y="6" width="30" height="24" rx="10" fill="#5865f2"/><circle cx="13" cy="18" r="3" fill="#fff"/><circle cx="23" cy="18" r="3" fill="#fff"/></svg>'},
- {n:'Wikipedia',u:'https://ru.wikipedia.org',i:'<svg viewBox="0 0 36 36"><text x="18" y="27" text-anchor="middle" font-family="Georgia,serif" font-size="28" fill="#ece8ff">W</text></svg>'},
+ {n:'Wikipedia',u:'https://ru.wikipedia.org',i:'<svg viewBox="0 0 36 36"><text x="18" y="27" text-anchor="middle" font-family="Georgia,serif" font-size="28" fill="currentColor">W</text></svg>'},
  {n:'Reddit',u:'https://www.reddit.com',i:'<svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="15" fill="#ff4500"/><ellipse cx="18" cy="21" rx="8" ry="5.5" fill="#fff"/><circle cx="15" cy="20" r="1.5" fill="#ff4500"/><circle cx="21" cy="20" r="1.5" fill="#ff4500"/></svg>'}
 ];
-var custom=[];try{custom=JSON.parse(localStorage.getItem('nova.tiles')||'[]')}catch(e){}
-function save(){try{localStorage.setItem('nova.tiles',JSON.stringify(custom))}catch(e){}}
-var box=document.getElementById('tiles');
+var custom=[],editable=true,lastRaw=null;
+function readState(raw){lastRaw=raw;try{var value=raw===null?[]:JSON.parse(raw);if(!Array.isArray(value))throw new Error('format');custom=value;editable=true;return true}catch(e){custom=[];editable=false;return false}}
+try{if(!readState(localStorage.getItem('nova.tiles')))tell('Ярлыки недоступны. Сохранённые данные не изменены.')}catch(e){editable=false;tell('Ярлыки недоступны. Сохранённые данные не изменены.')}
+function refreshIfChanged(){var raw=localStorage.getItem('nova.tiles');if(raw===lastRaw)return false;if(!readState(raw)){setAdd(false);render();tell('Ярлыки недоступны. Сохранённые данные не изменены.')}else{render();tell('Ярлыки изменились в другой вкладке. Повторите действие.')}return true}
+function save(next){if(!editable)return false;try{if(refreshIfChanged())return false;var data=JSON.stringify(next);localStorage.setItem('nova.tiles',data);lastRaw=data;custom=next;return true}catch(e){tell('Не удалось сохранить ярлыки. Попробуйте ещё раз.');return false}}
+var box=document.getElementById('tiles'),addForm=document.getElementById('add'),input=document.getElementById('u');
+function focusAdd(){var b=document.getElementById('add-toggle');if(b&&!b.disabled)b.focus()}
+function setAdd(show){addForm.classList.toggle('on',show);var b=document.getElementById('add-toggle');if(b)b.setAttribute('aria-expanded',String(show));if(show){tell('');input.focus()}else{input.value='';focusAdd()}}
 function render(){
  box.textContent='';
- DEF.forEach(function(d){var a=document.createElement('a');a.className='tile';a.href=d.u;a.innerHTML=d.i;var s=document.createElement('span');s.textContent=d.n;a.appendChild(s);box.appendChild(a)});
- custom.forEach(function(c,idx){var a=document.createElement('a');a.className='tile';a.href=c.u;
-  var l=document.createElement('div');l.className='letter';l.textContent=(c.n||'?').charAt(0).toUpperCase();a.appendChild(l);
-  var s=document.createElement('span');s.textContent=c.n;a.appendChild(s);
-  var x=document.createElement('button');x.className='x';x.type='button';x.textContent='×';x.setAttribute('aria-label','Убрать');
-  x.onclick=function(e){e.preventDefault();custom.splice(idx,1);save();render()};a.appendChild(x);box.appendChild(a)});
- var b=document.createElement('button');b.className='tile';b.type='button';
- b.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span>Добавить</span>';
- b.onclick=function(){var f=document.getElementById('add');f.classList.toggle('on');document.getElementById('u').focus()};
- box.appendChild(b)}
-document.getElementById('add').addEventListener('submit',function(e){e.preventDefault();
- var inp=document.getElementById('u'),t=inp.value.trim();if(!t)return;
- var url=/^https?:\/\//i.test(t)?t:'https://'+t,h;try{h=new URL(url).hostname.replace(/^www\./,'')}catch(x){return}
- custom.push({n:h,u:url});save();inp.value='';this.classList.remove('on');render()});
+ DEF.forEach(function(d){var a=document.createElement('a');a.className='tile';a.href=d.u;a.title=d.n;a.innerHTML=d.i;var text=document.createElement('span');text.textContent=d.n;a.appendChild(text);box.appendChild(a)});
+ custom.forEach(function(c,idx){var u=c&&safeAddress(c.u);if(!u)return;var name=typeof c.n==='string'&&c.n.trim()?c.n.trim():u.hostname.replace(/^www\./,'');var wrap=document.createElement('div');wrap.className='tile-wrap';var a=document.createElement('a');a.className='tile';a.href=u.href;a.title=name;
+  var l=document.createElement('div');l.className='letter';l.textContent=name.charAt(0).toUpperCase()||'?';l.setAttribute('aria-hidden','true');a.appendChild(l);
+  var label=document.createElement('span');label.textContent=name;a.appendChild(label);
+  var x=document.createElement('button');x.className='x';x.type='button';x.textContent='×';x.title='Убрать ярлык '+name;x.setAttribute('aria-label','Убрать ярлык '+name);x.disabled=!editable;
+  x.onclick=function(){var next=custom.slice();next.splice(idx,1);if(save(next)){tell('Ярлык удалён');render();focusAdd()}};wrap.appendChild(a);wrap.appendChild(x);box.appendChild(wrap)});
+ var b=document.createElement('button');b.className='tile';b.id='add-toggle';b.type='button';b.disabled=!editable;b.setAttribute('aria-controls','add');b.setAttribute('aria-expanded',String(addForm.classList.contains('on')));
+ b.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Добавить</span>';
+ b.onclick=function(){setAdd(!addForm.classList.contains('on'))};box.appendChild(b)}
+document.getElementById('cancel-add').onclick=function(){tell('');setAdd(false)};
+addForm.addEventListener('submit',function(e){e.preventDefault();try{if(refreshIfChanged())return}catch(x){tell('Не удалось прочитать ярлыки. Сохранённые данные не изменены.');return}if(!editable)return;var t=input.value.trim(),u=t&&addressWithoutScheme(t);if(!u){tell('Укажите допустимый веб-адрес без логина и пароля.');input.focus();return}
+ var exists=DEF.concat(custom).some(function(c){var old=c&&safeAddress(c.u);return old&&old.href===u.href});if(exists){tell('Такой ярлык уже есть.');input.focus();return}
+ if(custom.length>=100){tell('Слишком много сохранённых ярлыков. Удалите ненужные, чтобы добавить новый.');return}
+ if(save(custom.concat([{n:u.hostname.replace(/^www\./,''),u:u.href}]))){setAdd(false);render();focusAdd();tell('Ярлык добавлен')}});
 render();
 })();
 </script>
