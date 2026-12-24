@@ -1,0 +1,51 @@
+name: TimurBrowser installed release gates (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-release-gates-dec24']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-release-gates-dec24' && github.repository == 'boxtimur003-collab/nova-browser'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify the exact successful predecessor runs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $legacy = gh api repos/boxtimur003-collab/nova-browser/actions/runs/50278960899 | ConvertFrom-Json
+          $candidate = gh api repos/boxtimur003-collab/nova-browser/actions/runs/51636191978 | ConvertFrom-Json
+          if ($legacy.head_sha -ne 'f6aa7813530733e7401179d421acb73b823b2bc7' -or $legacy.conclusion -ne 'success') { throw 'Legacy exact run mismatch' }
+          if ($candidate.head_sha -ne '2b5ddabe343ae14709eda537c96b948ae9c44641' -or $candidate.conclusion -ne 'success') { throw 'Candidate exact run mismatch' }
+      - uses: actions/download-artifact@v4
+        with:
+          repository: boxtimur003-collab/nova-browser
+          run-id: 50278960899
+          github-token: ${{ github.token }}
+          name: Nova-Windows
+          path: ${{ runner.temp }}/tb-legacy
+      - uses: actions/download-artifact@v4
+        with:
+          repository: boxtimur003-collab/nova-browser
+          run-id: 51636191978
+          github-token: ${{ github.token }}
+          name: TimurBrowser-Windows-QA-unsigned
+          path: ${{ runner.temp }}/tb-candidate
+      - name: Synthetic exact installed migration and localhost HTTPS native UI gates
+        shell: pwsh
+        run: |
+          $legacy = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'tb-legacy') -Filter 'Nova-Setup-0.1.0.exe' -Recurse)
+          $candidate = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'tb-candidate') -Filter 'TimurBrowser-Setup-0.1.0.exe' -Recurse)
+          if ($legacy.Count -ne 1 -or $candidate.Count -ne 1) { throw 'Exact installers absent or ambiguous' }
+          $root = Join-Path $env:RUNNER_TEMP ('tb-installed-' + [Guid]::NewGuid().ToString('N'))
+          pwsh -NoProfile -File desktop/tests/windows-gates/run.ps1 -LegacyInstaller $legacy[0].FullName -CandidateInstaller $candidate[0].FullName -QaRoot $root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
