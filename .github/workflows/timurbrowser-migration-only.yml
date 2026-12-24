@@ -1,0 +1,179 @@
+# QA-only branch. Compile/build may run once after root approval;
+# installed migration remains HARD-DISABLED until a separately reviewed exact
+# immutable candidate artifact and one-shot activation gate are supplied.
+name: TimurBrowser P0 compile and migration gate (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-v5-migration-only-dec24']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  source-proof:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-v5-migration-only-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact product parent and fixture-only additions
+        shell: pwsh
+        run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1'){throw 'Disposable exact Windows first attempt only'}
+          $expectedParent='307cea83cc90a5cba3a223f41ef16a83b7cc356d'
+          $expectedTree='c9f752dd300b7d78766098d2f4b6d0e5916ebf40'
+          git merge-base --is-ancestor $expectedParent HEAD
+          if($LASTEXITCODE -ne 0 -or (git rev-parse "$expectedParent^{tree}") -ne $expectedTree){throw 'Product proof mismatch'}
+          $actual=@(git diff --name-only $expectedParent HEAD | Sort-Object)
+          $allowed=@(@('.github/workflows/timurbrowser-migration-only.yml','desktop/tests/migration-only/OwnedMigrationProcess.cs','desktop/tests/migration-only/migration-only.js') | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          node --check desktop/tests/migration-only/migration-only.js
+          if($LASTEXITCODE -ne 0){throw 'Migration fixture syntax'}
+      - name: Compile QA-only owned process helper (do not execute)
+        shell: pwsh
+        run: |
+          $csc=Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          $source=Join-Path $PWD 'desktop/tests/migration-only/OwnedMigrationProcess.cs'
+          $out=Join-Path $env:RUNNER_TEMP 'TimurBrowserMigrationOwned.exe'
+          if(Test-Path -LiteralPath $out){throw 'Unexpected helper exists'}
+          & $csc '/nologo' '/target:exe' '/platform:x64' "/out:$out" $source
+          if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out)){throw 'QA helper build failed'}
+          Write-Output 'MIGRATION_HELPER_COMPILED_NOT_EXECUTED'
+      - name: Build exact unsigned candidate (no publication)
+        working-directory: desktop
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm ci
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          npm audit --audit-level=high
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          npm test
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          npm run dist
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          $files=@(Get-ChildItem 'dist' -Filter 'TimurBrowser-Setup-0.1.0.exe' -File)
+          if($files.Count -ne 1){throw 'Exact candidate installer unavailable'}
+          $sha=(Get-FileHash -LiteralPath $files[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath 'dist/TimurBrowser-Setup-0.1.0.exe.sha256' -Value $sha -Encoding ascii
+          Write-Output "MIGRATION_CANDIDATE_SHA256=$sha"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TimurBrowser-P0-compile-only-unsigned
+          path: |
+            desktop/dist/TimurBrowser-Setup-0.1.0.exe
+            desktop/dist/TimurBrowser-Setup-0.1.0.exe.sha256
+          if-no-files-found: error
+  android-source:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-v5-migration-only-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact product source, fixture additions only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          expected=307cea83cc90a5cba3a223f41ef16a83b7cc356d
+          git merge-base --is-ancestor "$expected" HEAD
+          test "$(git rev-parse "${expected}^{tree}")" = c9f752dd300b7d78766098d2f4b6d0e5916ebf40
+          test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/timurbrowser-migration-only.yml desktop/tests/migration-only/OwnedMigrationProcess.cs desktop/tests/migration-only/migration-only.js | sort)"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Compile Android debug APK only (non-compatible test signer)
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+  migration:
+    if: false
+    needs: [source-proof, android-source]
+    # Future exact root-approved one-shot gate must also bind event.before to
+    # the exact reviewed prior fixture head. No manual/rerun activation.
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact immutable predecessor artifacts (disabled until reviewed)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $legacy=gh api repos/boxtimur003-collab/nova-browser/actions/runs/50278960899 | ConvertFrom-Json
+          if($LASTEXITCODE -ne 0 -or $legacy.head_sha -ne 'f6aa7813530733e7401179d421acb73b823b2bc7' -or $legacy.conclusion -ne 'success'){throw 'Legacy exact run mismatch'}
+          $artifact=gh api repos/boxtimur003-collab/nova-browser/actions/artifacts/17218753099 | ConvertFrom-Json
+          if($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'Nova-Windows' -or $artifact.digest -ne 'sha256:647313309d9279fd76d18bad7b8505563c1ec656ffa5fdf8979d32f7937496a0' -or $artifact.workflow_run.id -ne 50278960899){throw 'Legacy artifact identity mismatch'}
+          $candidateRun=0
+          $candidateHead='UNSET_EXACT_SUCCESSFUL_COMPILE_HEAD'
+          $candidateArtifactId=0
+          $candidateArchiveDigest='UNSET_EXACT_ARTIFACT_DIGEST'
+          if($candidateRun -le 0 -or $candidateArtifactId -le 0 -or $candidateHead -notmatch '^[0-9a-f]{40}$' -or $candidateArchiveDigest -notmatch '^sha256:[0-9a-f]{64}$'){throw 'No reviewed immutable candidate artifact'}
+          $candidate=gh api "repos/boxtimur003-collab/nova-browser/actions/runs/$candidateRun" | ConvertFrom-Json
+          $ca=gh api "repos/boxtimur003-collab/nova-browser/actions/artifacts/$candidateArtifactId" | ConvertFrom-Json
+          if($candidate.head_sha -ne $candidateHead -or $candidate.conclusion -ne 'success' -or $ca.expired -or $ca.name -ne 'TimurBrowser-P0-compile-only-unsigned' -or $ca.digest -ne $candidateArchiveDigest -or $ca.workflow_run.id -ne $candidateRun){throw 'Candidate immutable artifact mismatch'}
+      - uses: actions/download-artifact@v4
+        with:
+          repository: boxtimur003-collab/nova-browser
+          run-id: 50278960899
+          github-token: ${{ github.token }}
+          name: Nova-Windows
+          path: ${{ runner.temp }}/tb-legacy
+      - uses: actions/download-artifact@v4
+        with:
+          repository: boxtimur003-collab/nova-browser
+          run-id: 0 # Hard-disabled; replace only with reviewed successful compile run.
+          github-token: ${{ github.token }}
+          name: TimurBrowser-P0-compile-only-unsigned
+          path: desktop/dist
+      - name: Compile fixed owned-process helper for this disposable run
+        shell: pwsh
+        run: |
+          $csc=Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          $source=Join-Path $PWD 'desktop/tests/migration-only/OwnedMigrationProcess.cs'
+          $out=Join-Path $env:RUNNER_TEMP 'TimurBrowserMigrationOwned.exe'
+          if(Test-Path -LiteralPath $out){throw 'Unexpected helper exists'}
+          & $csc '/nologo' '/target:exe' '/platform:x64' "/out:$out" $source
+          if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out)){throw 'QA helper build failed'}
+      - name: Exact installed migration only (no CA or HTTPS permission tests)
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $legacy=@(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'tb-legacy') -Filter 'Nova-Setup-0.1.0.exe' -Recurse -File)
+          $candidate=@(Get-ChildItem (Join-Path $PWD 'desktop/dist') -Filter 'TimurBrowser-Setup-0.1.0.exe' -File)
+          if($legacy.Count -ne 1 -or $candidate.Count -ne 1){throw 'Exact installer absent or ambiguous'}
+          $legacySha=(Get-FileHash -LiteralPath $legacy[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if($legacySha -ne '07e368fbde1ca8297072169db1fdda0a9d42c852773883618404310481261c4f' -or $legacy[0].Length -ne 81936291){throw 'Legacy installer hash mismatch'}
+          $expectedCandidate='UNSET_EXACT_REVIEWED_CANDIDATE_INSTALLER_SHA256'
+          $candidateSha=(Get-FileHash -LiteralPath $candidate[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if($expectedCandidate -notmatch '^[0-9a-f]{64}$' -or $candidateSha -ne $expectedCandidate){throw 'Candidate installer hash mismatch'}
+          $env:TIMUR_MIGRATION_ROOT=Join-Path $env:RUNNER_TEMP ('tb-migration-'+[Guid]::NewGuid().ToString('N'))
+          $env:TIMUR_MIGRATION_LEGACY_INSTALLER=$legacy[0].FullName
+          $env:TIMUR_MIGRATION_CANDIDATE_INSTALLER=$candidate[0].FullName
+          $env:TIMUR_MIGRATION_CANDIDATE_SHA256=$expectedCandidate
+          $env:TIMUR_MIGRATION_HELPER=Join-Path $env:RUNNER_TEMP 'TimurBrowserMigrationOwned.exe'
+          node desktop/tests/migration-only/migration-only.js
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
