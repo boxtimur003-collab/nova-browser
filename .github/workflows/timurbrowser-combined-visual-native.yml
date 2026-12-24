@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-visual:
-    if: false # Hard disabled. Fresh exact review/authorization before activation.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-visual-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.created == true && github.event.before == '0000000000000000000000000000000000000000'
     runs-on: windows-latest
     timeout-minutes: 18
     defaults:
@@ -16,20 +16,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
-      - name: Verify exact combined visual product parent and only four QA additions
+      - name: Verify exact disabled fixture parent, combined product and four QA additions
         shell: pwsh
         run: |
           if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/qa/timurbrowser-visual-native-dec24' -or $env:GITHUB_REPOSITORY -ne 'boxtimur003-collab/nova-browser'){throw 'Disposable exact Windows first attempt only'}
-          if((git rev-parse 'HEAD^1') -ne 'efdccf144b0f79ec7e1f5dc42e6bdb17f7be3684' -or (git rev-parse 'HEAD^1^{tree}') -ne '6fc3319850d6857cf5dbec1f98f2e21c6807dcbd'){throw 'Exact combined source mismatch'}
+          if((git rev-parse 'HEAD^1') -ne 'edf1c8282753c91ceab349c16ee8b2994417f49d' -or (git rev-parse 'HEAD^1^{tree}') -ne '1bcd52175a3a248d6221b962d94d8cce52568b25'){throw 'Exact reviewed QA fixture mismatch'}
+          if((git rev-parse 'HEAD~2') -ne 'efdccf144b0f79ec7e1f5dc42e6bdb17f7be3684' -or (git rev-parse 'HEAD~2^{tree}') -ne '6fc3319850d6857cf5dbec1f98f2e21c6807dcbd'){throw 'Exact combined source mismatch'}
           if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
-          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
+          $actual=@(git diff --name-only 'HEAD~2' HEAD | Sort-Object)
           $allowed=@(@('.github/workflows/timurbrowser-combined-visual-native.yml','desktop/tests/electron-phase-a.js','desktop/tests/electron-product-zoom.js','desktop/tests/electron-product-themes.js') | Sort-Object)
           if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          $activation=@(git diff --name-only 'HEAD^1' HEAD)
+          if($activation.Count -ne 1 -or $activation[0] -ne '.github/workflows/timurbrowser-combined-visual-native.yml'){throw 'Activation must change workflow only'}
           foreach($file in @('tests/electron-phase-a.js','tests/electron-product-zoom.js','tests/electron-product-themes.js')){node --check $file;if($LASTEXITCODE -ne 0){throw 'Native fixture syntax'}}
       - run: npm ci
       - run: npm test
