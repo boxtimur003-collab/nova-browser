@@ -55,6 +55,24 @@ async function run(){
  async function openVault(){
   await ui("document.querySelector('#mainmenu').click()");await button('Сохранённые пароли','.menu');
  }
+ // Wait for the same synthetic mutation to be reflected by the actual vault
+ // UI, not just its disk write. Prior list node is retained only until the
+ // confirmed UI rerender, then released. No passwords in the observer.
+ async function markPriorList(){assert.equal(await ui("!!(window.__qaVaultPriorList=document.querySelector('#vb'))"),true);}
+ async function waitRows(hosts,replaced=false){
+  const wanted=hosts.map(x=>'Редактировать пароль для '+x);
+  await until(()=>ui(`(()=>{
+   const list=document.querySelector('#vb');if(!list||document.querySelector('#panel').hidden||document.querySelector('.modal')||!list.querySelector('.vault-toolbar'))return false;
+   if(${replaced}&&list===window.__qaVaultPriorList)return false;
+   const rows=[...list.querySelectorAll('.row')];if(rows.length!==${wanted.length})return false;
+   const labels=rows.map(r=>r.querySelector('button[aria-label^="Редактировать пароль для "]')?.getAttribute('aria-label'));
+   return ${JSON.stringify(wanted)}.every(x=>labels.includes(x));
+  })()`),'vault UI rerender matches synthetic rows');
+  if(replaced)await ui('delete window.__qaVaultPriorList');
+ }
+ async function revealFixture(){
+  await ui(`document.querySelector('[aria-label="Редактировать пароль для fixture.test"]').closest('.row').querySelector('.actions .btn').click()`);
+ }
  async function unlock(){
   await openVault();await waitText('Разблокировать','#panel');await button('Разблокировать','#panel');await fill(0,'fixture-pin-only');await button('Разблокировать','.modal');await waitText('Добавить пароль','#panel');
  }
@@ -73,35 +91,35 @@ async function run(){
   await waitText(edit?'Заменить запись?':'Добавить запись?','.modal');
   assert.equal(await ui("document.activeElement.textContent"),'Отмена');
   assert.equal(await ui(`document.querySelector('.modal').textContent.includes(${JSON.stringify(password)})`),false);
-  await button(confirm?(edit?'Заменить':'Добавить'):'Отмена','.modal');
+  if(confirm)await markPriorList();await button(confirm?(edit?'Заменить':'Добавить'):'Отмена','.modal');
  }
  mark('ADD');
  await entry('HTTPS://FIXTURE.TEST:443/','account',first,false,false);
- assert.equal(data().parsed.vault.items.length,0);
+ await waitRows([]);assert.equal(data().parsed.vault.items.length,0);
  await entry('HTTPS://FIXTURE.TEST:443/','account',first);
- await until(()=>data().parsed.vault.items.length===1,'first encrypted record');
+ await until(()=>data().parsed.vault.items.length===1,'first encrypted record');await waitRows(['fixture.test'],true);
  let one=data();assert.equal(one.parsed.vault.items[0].origin,'https://fixture.test');assert.ok(!one.raw.includes(first));assert.ok(safeStorage.decryptString(Buffer.from(one.parsed.vault.items[0].pw,'base64'))===first,'first OS cipher roundtrip');
- await entry('https://second.test','other',second);await until(()=>data().parsed.vault.items.length===2,'second encrypted record');
+ await entry('https://second.test','other',second);await until(()=>data().parsed.vault.items.length===2,'second encrypted record');await waitRows(['fixture.test','second.test'],true);
  let two=data();const stable=JSON.stringify(two.parsed.vault.items[1]);assert.ok(!two.raw.includes(first)&&!two.raw.includes(second));assert.ok(safeStorage.decryptString(Buffer.from(two.parsed.vault.items[1].pw,'base64'))===second,'second OS cipher roundtrip');
  mark('REPLACE');
  await entry('https://fixture.test','account',changed,true);
- await until(()=>{const x=data().parsed.vault.items[0];return safeStorage.decryptString(Buffer.from(x.pw,'base64'))===changed;},'replacement encrypted');
+ await until(()=>{const x=data().parsed.vault.items[0];return safeStorage.decryptString(Buffer.from(x.pw,'base64'))===changed;},'replacement encrypted');await waitRows(['fixture.test','second.test'],true);
  const after=data();assert.equal(after.parsed.vault.items[0].id,one.parsed.vault.items[0].id);assert.equal(JSON.stringify(after.parsed.vault.items[1]),stable);
  assert.ok(!after.raw.includes(changed)&&!after.raw.includes(first)&&!after.raw.includes(second));
  mark('REVEAL');
- await button('Показать','#vb .row:first-of-type').catch(async()=>ui("[...document.querySelectorAll('#vb .row button')].find(x=>x.textContent==='Показать').click()"));
+ await revealFixture();
  await waitText(changed,'.modal');
  await until(()=>ui("!document.querySelector('.modal')"),'15 second reveal expiry',18000);
  assert.equal(await ui(`document.body.textContent.includes(${JSON.stringify(changed)})`),false);
  mark('MINIMIZE');
- await ui("[...document.querySelectorAll('#vb .row button')].find(x=>x.textContent==='Показать').click()");await waitText(changed,'.modal');
+ await revealFixture();await waitText(changed,'.modal');
  win.minimize();await until(()=>win.isMinimized(),'actual minimize');await until(()=>ui("!document.querySelector('.modal')&&document.querySelector('#panel').hidden"),'secret cleared on minimize');
  win.restore();win.focus();await until(()=>win.isFocused()&&win.isVisible(),'restored focused window');
- await unlock();
+ await unlock();await waitRows(['fixture.test','second.test']);
  mark('REMOVE');
- await ui("document.querySelector('[aria-label=\"Удалить пароль для fixture.test\"]').click()");await waitText('Удалить пароль?','.modal');await button('Отмена','.modal');assert.equal(data().parsed.vault.items.length,2);
- await ui("document.querySelector('[aria-label=\"Удалить пароль для fixture.test\"]').click()");await waitText('Удалить пароль?','.modal');await button('Удалить','.modal');
- await until(()=>data().parsed.vault.items.length===1,'confirmed removal');assert.equal(JSON.stringify(data().parsed.vault.items[0]),stable);
+ await ui("document.querySelector('[aria-label=\"Удалить пароль для fixture.test\"]').click()");await waitText('Удалить пароль?','.modal');await button('Отмена','.modal');await waitRows(['fixture.test','second.test']);assert.equal(data().parsed.vault.items.length,2);
+ await ui("document.querySelector('[aria-label=\"Удалить пароль для fixture.test\"]').click()");await waitText('Удалить пароль?','.modal');await markPriorList();await button('Удалить','.modal');
+ await until(()=>data().parsed.vault.items.length===1,'confirmed removal');await waitRows(['second.test'],true);assert.equal(JSON.stringify(data().parsed.vault.items[0]),stable);
  mark('COMPLETE');
  finish(0);
 }
