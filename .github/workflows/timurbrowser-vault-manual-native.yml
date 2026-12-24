@@ -1,0 +1,45 @@
+# QA-only local proposal, no native activation before separate review.
+name: TimurBrowser manual vault native (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-vault-manual-dec24']
+permissions:
+  contents: read
+jobs:
+  native-vault:
+    if: false # Hard disabled. Explicit separate authorization required.
+    runs-on: windows-latest
+    timeout-minutes: 14
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact synthetic source parent and only two QA files
+        shell: pwsh
+        run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/qa/timurbrowser-vault-manual-dec24' -or $env:GITHUB_REPOSITORY -ne 'boxtimur003-collab/nova-browser'){throw 'Disposable exact Windows first attempt only'}
+          if((git rev-parse 'HEAD^1') -ne 'f8878c5cbdcb0ce310814fcbd1d29ea22e6bd9f5' -or (git rev-parse 'HEAD^1^{tree}') -ne '0ffd534f187e591b951a0bb39b40ee600852af9f'){throw 'Exact source mismatch'}
+          if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
+          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
+          $allowed=@(@('.github/workflows/timurbrowser-vault-manual-native.yml','desktop/tests/electron-vault-manual.js') | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          node --check tests/electron-vault-manual.js
+          if($LASTEXITCODE -ne 0){throw 'Vault fixture syntax'}
+      - run: npm ci
+      - run: npm test
+      - name: Synthetic trusted UI and Windows OS encryption only
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          TIMUR_VAULT_MANUAL_GUARD: 'verified-hosted-vault-manual-v1'
+          TIMUR_VAULT_MANUAL_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          & '.\node_modules\.bin\electron.cmd' 'tests/electron-vault-manual.js'
+          if($LASTEXITCODE -ne 0){throw 'Exact isolated vault failed; no retry'}
