@@ -1,0 +1,59 @@
+# QA-only local proposal. Exact combined product source, separate synthetic processes.
+name: TimurBrowser combined visual native (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-visual-native-dec24']
+permissions:
+  contents: read
+jobs:
+  native-visual:
+    if: false # Hard disabled. Fresh exact review/authorization before activation.
+    runs-on: windows-latest
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact combined visual product parent and only four QA additions
+        shell: pwsh
+        run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/qa/timurbrowser-visual-native-dec24' -or $env:GITHUB_REPOSITORY -ne 'boxtimur003-collab/nova-browser'){throw 'Disposable exact Windows first attempt only'}
+          if((git rev-parse 'HEAD^1') -ne 'efdccf144b0f79ec7e1f5dc42e6bdb17f7be3684' -or (git rev-parse 'HEAD^1^{tree}') -ne '6fc3319850d6857cf5dbec1f98f2e21c6807dcbd'){throw 'Exact combined source mismatch'}
+          if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
+          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
+          $allowed=@(@('.github/workflows/timurbrowser-combined-visual-native.yml','desktop/tests/electron-phase-a.js','desktop/tests/electron-product-zoom.js','desktop/tests/electron-product-themes.js') | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          foreach($file in @('tests/electron-phase-a.js','tests/electron-product-zoom.js','tests/electron-product-themes.js')){node --check $file;if($LASTEXITCODE -ne 0){throw 'Native fixture syntax'}}
+      - run: npm ci
+      - run: npm test
+      - name: Actual Phase A regressions in independent synthetic profile
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          & '.\node_modules\.bin\electron.cmd' 'tests/electron-phase-a.js'
+          if($LASTEXITCODE -ne 0){throw 'Exact combined Phase A failed; no retry'}
+      - name: Actual isolated zoom product controls in fresh synthetic profile
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          TIMUR_PRODUCT_ZOOM_GUARD: 'verified-hosted-product-zoom-v1'
+          TIMUR_PRODUCT_ZOOM_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          & '.\node_modules\.bin\electron.cmd' 'tests/electron-product-zoom.js'
+          if($LASTEXITCODE -ne 0){throw 'Exact combined zoom failed; no retry'}
+      - name: Actual local theme controls in independent fresh synthetic profile
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          TIMUR_PRODUCT_THEME_GUARD: 'verified-hosted-product-theme-v1'
+          TIMUR_PRODUCT_THEME_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          & '.\node_modules\.bin\electron.cmd' 'tests/electron-product-themes.js'
+          if($LASTEXITCODE -ne 0){throw 'Exact combined themes failed; no retry'}
