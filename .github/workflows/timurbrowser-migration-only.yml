@@ -1,6 +1,5 @@
-# QA-only branch. Compile/build may run once after root approval;
-# installed migration remains HARD-DISABLED until a separately reviewed exact
-# immutable candidate artifact and one-shot activation gate are supplied.
+# QA-only one-shot activation. Exact previously reviewed product and installer
+# archive bytes are required. No manual dispatch or rerun activation.
 name: TimurBrowser P0 compile and migration gate (isolated)
 on:
   push:
@@ -104,10 +103,8 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon
   migration:
-    if: false
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-v5-migration-only-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == 'af1e91f615a59a88c6dc8f77ea3da7c51d2b8608'
     needs: [source-proof, android-source]
-    # Future exact root-approved one-shot gate must also bind event.before to
-    # the exact reviewed prior fixture head. No manual/rerun activation.
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -118,37 +115,70 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
-      - name: Verify exact immutable predecessor artifacts (disabled until reviewed)
+      - name: Verify exact immutable predecessor artifacts and root gate
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1'){throw 'Disposable exact Windows first attempt only'}
+          if((git rev-parse 'HEAD^1') -ne 'af1e91f615a59a88c6dc8f77ea3da7c51d2b8608' -or (git rev-parse 'HEAD^1^{tree}') -ne 'ec7e0ad2df18962a8af985cd36b8914dbec9a558'){throw 'One-shot activation parent mismatch'}
+          if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
+          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
+          $allowed=@(@('.github/workflows/timurbrowser-migration-only.yml','desktop/tests/migration-only/OwnedMigrationProcess.cs','desktop/tests/migration-only/migration-only.js') | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected activation diff'}
           $legacy=gh api repos/boxtimur003-collab/nova-browser/actions/runs/50278960899 | ConvertFrom-Json
           if($LASTEXITCODE -ne 0 -or $legacy.head_sha -ne 'f6aa7813530733e7401179d421acb73b823b2bc7' -or $legacy.conclusion -ne 'success'){throw 'Legacy exact run mismatch'}
           $artifact=gh api repos/boxtimur003-collab/nova-browser/actions/artifacts/17218753099 | ConvertFrom-Json
-          if($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'Nova-Windows' -or $artifact.digest -ne 'sha256:647313309d9279fd76d18bad7b8505563c1ec656ffa5fdf8979d32f7937496a0' -or $artifact.workflow_run.id -ne 50278960899){throw 'Legacy artifact identity mismatch'}
-          $candidateRun=0
-          $candidateHead='UNSET_EXACT_SUCCESSFUL_COMPILE_HEAD'
-          $candidateArtifactId=0
-          $candidateArchiveDigest='UNSET_EXACT_ARTIFACT_DIGEST'
-          if($candidateRun -le 0 -or $candidateArtifactId -le 0 -or $candidateHead -notmatch '^[0-9a-f]{40}$' -or $candidateArchiveDigest -notmatch '^sha256:[0-9a-f]{64}$'){throw 'No reviewed immutable candidate artifact'}
-          $candidate=gh api "repos/boxtimur003-collab/nova-browser/actions/runs/$candidateRun" | ConvertFrom-Json
-          $ca=gh api "repos/boxtimur003-collab/nova-browser/actions/artifacts/$candidateArtifactId" | ConvertFrom-Json
-          if($candidate.head_sha -ne $candidateHead -or $candidate.conclusion -ne 'success' -or $ca.expired -or $ca.name -ne 'TimurBrowser-P0-compile-only-unsigned' -or $ca.digest -ne $candidateArchiveDigest -or $ca.workflow_run.id -ne $candidateRun){throw 'Candidate immutable artifact mismatch'}
-      - uses: actions/download-artifact@v4
-        with:
-          repository: boxtimur003-collab/nova-browser
-          run-id: 50278960899
-          github-token: ${{ github.token }}
-          name: Nova-Windows
-          path: ${{ runner.temp }}/tb-legacy
-      - uses: actions/download-artifact@v4
-        with:
-          repository: boxtimur003-collab/nova-browser
-          run-id: 0 # Hard-disabled; replace only with reviewed successful compile run.
-          github-token: ${{ github.token }}
-          name: TimurBrowser-P0-compile-only-unsigned
-          path: desktop/dist
+          if($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'Nova-Windows' -or $artifact.digest -ne 'sha256:647313309d9279fd76d18bad7b8505563c1ec656ffa5fdf8979d32f7937496a0' -or $artifact.size_in_bytes -ne 163641067 -or $artifact.workflow_run.id -ne 50278960899 -or $artifact.workflow_run.head_sha -ne 'f6aa7813530733e7401179d421acb73b823b2bc7' -or $artifact.workflow_run.repository_id -ne 1501875160){throw 'Legacy artifact identity mismatch'}
+          $candidate=gh api repos/boxtimur003-collab/nova-browser/actions/runs/51644430768 | ConvertFrom-Json
+          if($LASTEXITCODE -ne 0 -or $candidate.head_sha -ne 'af1e91f615a59a88c6dc8f77ea3da7c51d2b8608' -or $candidate.conclusion -ne 'success' -or $candidate.run_attempt -ne 1 -or $candidate.repository.id -ne 1501875160){throw 'Candidate immutable run mismatch'}
+          $ca=gh api repos/boxtimur003-collab/nova-browser/actions/artifacts/17792306439 | ConvertFrom-Json
+          if($LASTEXITCODE -ne 0 -or $ca.expired -or $ca.name -ne 'TimurBrowser-P0-compile-only-unsigned' -or $ca.digest -ne 'sha256:9e522117e97cefb573542606aea6d4efa6e59290501c0b4d6f4a33f86c0311df' -or $ca.size_in_bytes -ne 121985394 -or $ca.workflow_run.id -ne 51644430768 -or $ca.workflow_run.head_sha -ne 'af1e91f615a59a88c6dc8f77ea3da7c51d2b8608' -or $ca.workflow_run.repository_id -ne 1501875160){throw 'Candidate immutable artifact mismatch'}
+          $source=gh api repos/boxtimur003-collab/nova-browser/actions/jobs/159634773194 | ConvertFrom-Json
+          if($LASTEXITCODE -ne 0 -or $source.run_id -ne 51644430768 -or $source.head_sha -ne 'af1e91f615a59a88c6dc8f77ea3da7c51d2b8608' -or $source.name -ne 'source-proof' -or $source.conclusion -ne 'success'){throw 'Successful source proof missing'}
+          $root=gh api repos/boxtimur003-collab/nova-browser/actions/runs/51645639484 | ConvertFrom-Json
+          if($LASTEXITCODE -ne 0 -or $root.head_sha -ne 'a36003a14b22d431645f03049e187a0c6cdf4af9' -or $root.conclusion -ne 'success' -or $root.run_attempt -ne 1 -or $root.repository.id -ne 1501875160){throw 'Successful native root gate missing'}
+          Write-Output 'MIGRATION_PREDECESSOR_PROOFS_VERIFIED'
+      - name: Download exact immutable archives, verify raw bytes and extract only installers
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          import hashlib, os, pathlib, shutil, subprocess, zipfile
+          def check(v):
+              if not v: raise RuntimeError("immutable archive guard")
+          def digest(p):
+              h=hashlib.sha256()
+              with open(p,"rb") as f:
+                  for b in iter(lambda:f.read(1024*1024),b""): h.update(b)
+              return h.hexdigest()
+          temp=pathlib.Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          workspace=pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True)
+          def fetch(id,archive_sha,archive_size,files,installer,size,sha,dest):
+              archive=temp/("tb-exact-"+str(id)+".zip")
+              check(not archive.exists() and not dest.exists())
+              with open(archive,"xb") as f:
+                  subprocess.run(["gh","api","repos/boxtimur003-collab/nova-browser/actions/artifacts/"+str(id)+"/zip"],stdout=f,check=True,timeout=100)
+              check(archive.stat().st_size==archive_size and digest(archive)==archive_sha)
+              with zipfile.ZipFile(archive) as z:
+                  check(sorted(z.namelist())==sorted(files))
+                  i=z.getinfo(installer)
+                  check(not i.is_dir() and i.file_size==size)
+                  if installer+".sha256" in files:
+                      m=z.getinfo(installer+".sha256")
+                      check(m.file_size<=80 and z.read(m).decode("ascii").strip()==sha)
+                  dest.mkdir(exist_ok=False)
+                  target=dest/installer
+                  with z.open(i) as source, open(target,"xb") as out:
+                      shutil.copyfileobj(source,out,1024*1024)
+                  check(target.stat().st_size==size and digest(target)==sha)
+              print("MIGRATION_IMMUTABLE_ARCHIVE_VERIFIED_"+str(id),flush=True)
+          fetch(17218753099,"647313309d9279fd76d18bad7b8505563c1ec656ffa5fdf8979d32f7937496a0",163641067,["Nova-Portable-0.1.0.exe","Nova-Setup-0.1.0.exe"],"Nova-Setup-0.1.0.exe",81936291,"07e368fbde1ca8297072169db1fdda0a9d42c852773883618404310481261c4f",temp/"tb-legacy")
+          fetch(17792306439,"9e522117e97cefb573542606aea6d4efa6e59290501c0b4d6f4a33f86c0311df",121985394,["TimurBrowser-Setup-0.1.0.exe","TimurBrowser-Setup-0.1.0.exe.sha256"],"TimurBrowser-Setup-0.1.0.exe",121978924,"0afbeeabd8790282203bdd8b022ed848e99a3f6e1c2ecb92fdac88861ca35f64",workspace/"desktop"/"dist")
+          '@ | python -
+          if($LASTEXITCODE -ne 0){throw 'Immutable archive verification failed'}
       - name: Compile fixed owned-process helper for this disposable run
         shell: pwsh
         run: |
@@ -167,9 +197,9 @@ jobs:
           if($legacy.Count -ne 1 -or $candidate.Count -ne 1){throw 'Exact installer absent or ambiguous'}
           $legacySha=(Get-FileHash -LiteralPath $legacy[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if($legacySha -ne '07e368fbde1ca8297072169db1fdda0a9d42c852773883618404310481261c4f' -or $legacy[0].Length -ne 81936291){throw 'Legacy installer hash mismatch'}
-          $expectedCandidate='UNSET_EXACT_REVIEWED_CANDIDATE_INSTALLER_SHA256'
+          $expectedCandidate='0afbeeabd8790282203bdd8b022ed848e99a3f6e1c2ecb92fdac88861ca35f64'
           $candidateSha=(Get-FileHash -LiteralPath $candidate[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          if($expectedCandidate -notmatch '^[0-9a-f]{64}$' -or $candidateSha -ne $expectedCandidate){throw 'Candidate installer hash mismatch'}
+          if($expectedCandidate -notmatch '^[0-9a-f]{64}$' -or $candidateSha -ne $expectedCandidate -or $candidate[0].Length -ne 121978924){throw 'Candidate installer hash mismatch'}
           $env:TIMUR_MIGRATION_ROOT=Join-Path $env:RUNNER_TEMP ('tb-migration-'+[Guid]::NewGuid().ToString('N'))
           $env:TIMUR_MIGRATION_LEGACY_INSTALLER=$legacy[0].FullName
           $env:TIMUR_MIGRATION_CANDIDATE_INSTALLER=$candidate[0].FullName

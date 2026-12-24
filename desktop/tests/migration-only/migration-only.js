@@ -13,7 +13,7 @@ const REPO='boxtimur003-collab/nova-browser';
 const REF='refs/heads/qa/timurbrowser-v5-migration-only-dec24';
 const codes=new Set(['GUARD','PREFLIGHT','SERVER_LISTEN','LEGACY_INSTALL_START','LEGACY_INSTALL_EXIT','LEGACY_REGISTRY','LEGACY_LAUNCH','LEGACY_LISTENER','LEGACY_CHROME','LEGACY_GUEST','LEGACY_MARKERS','LEGACY_QUIT','LEGACY_PROFILE','CANDIDATE_INSTALL_START','CANDIDATE_INSTALL_EXIT','CANDIDATE_REGISTRY','CANDIDATE_LAUNCH','CANDIDATE_LISTENER','CANDIDATE_CHROME','CANDIDATE_GUEST','CANDIDATE_MARKERS','CANDIDATE_QUIT','COMPLETE']);
 let stage='GUARD';
-function mark(next){assert.ok(codes.has(next));stage=next;console.log('MIGRATION_STAGE_'+next);}
+function mark(next){assert.ok(codes.has(next));stage=next;fs.writeSync(1,'MIGRATION_STAGE_'+next+'\n');}
 mark('GUARD');
 let fatalHandler=null;function fatal(){if(fatalHandler){fatalHandler();return}console.error('FAIL_MIGRATION_STAGE_'+stage);process.exit(1)};process.on('uncaughtException',fatal);process.on('unhandledRejection',fatal);
 const fail=()=>{throw Error('migration guard');};
@@ -29,7 +29,7 @@ function ordinaryFile(p){const s=fs.lstatSync(p);assert.ok(s.isFile()&&!s.isSymb
 mark('PREFLIGHT');
 const oldDir=path.join(parent,'tb-legacy'),newDir=path.join(workspace,'desktop','dist');
 const LEGACY_SHA='07e368fbde1ca8297072169db1fdda0a9d42c852773883618404310481261c4f',LEGACY_BYTES=81936291;
-const candidateSha=process.env.TIMUR_MIGRATION_CANDIDATE_SHA256||'';assert.match(candidateSha,/^[0-9a-f]{64}$/);
+const candidateSha='0afbeeabd8790282203bdd8b022ed848e99a3f6e1c2ecb92fdac88861ca35f64',CANDIDATE_BYTES=121978924;assert.equal(process.env.TIMUR_MIGRATION_CANDIDATE_SHA256,candidateSha);
 function verifyHash(file,expected,size){ordinaryFile(file);const fd=fs.openSync(file,'r');try{const st=fs.fstatSync(fd),length=st.size;assert.ok(length>0&&length<256*1024*1024&&(!size||length===size));const hash=crypto.createHash('sha256'),buf=Buffer.alloc(1024*1024);let n=0;while(n<length){const got=fs.readSync(fd,buf,0,Math.min(buf.length,length-n),null);assert.ok(got>0);hash.update(buf.subarray(0,got));n+=got;}assert.equal(fs.fstatSync(fd).size,length);assert.equal(hash.digest('hex'),expected);}finally{fs.closeSync(fd)}}
 assert.ok(under(root,parent)&&path.dirname(root).toLowerCase()===parent.toLowerCase()&&/^tb-migration-[a-f0-9]{32}$/i.test(path.basename(root)));
 assert.ok(under(legacyArtifact,oldDir)&&path.basename(legacyArtifact)==='Nova-Setup-0.1.0.exe');
@@ -40,7 +40,7 @@ assert.ok(under(fs.realpathSync.native(ordinaryFile(legacyArtifact)),fs.realpath
 assert.ok(under(fs.realpathSync.native(ordinaryFile(candidateArtifact)),fs.realpathSync.native(ordinaryDir(newDir))));
 const names=['Nova','nova-browser','TimurBrowser'];
 for(const n of names)assert.equal(lstatMaybe(path.join(appData,n)),null,'no preexisting profile may be used');
-verifyHash(legacyArtifact,LEGACY_SHA,LEGACY_BYTES);verifyHash(candidateArtifact,candidateSha);console.log('MIGRATION_INSTALLERS_HASH_VERIFIED');
+verifyHash(legacyArtifact,LEGACY_SHA,LEGACY_BYTES);verifyHash(candidateArtifact,candidateSha,CANDIDATE_BYTES);console.log('MIGRATION_INSTALLERS_HASH_VERIFIED');
 assert.equal(lstatMaybe(root),null);fs.mkdirSync(root);ordinaryDir(root);
 const target=path.join(root,'installed');
 const childEnv={};for(const k of ['SystemRoot','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP','APPDATA','LOCALAPPDATA','USERPROFILE','USERNAME','USERDOMAIN','HOMEDRIVE','HOMEPATH','PROGRAMDATA','ProgramFiles','ProgramFiles(x86)','CommonProgramFiles','CommonProgramFiles(x86)','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE'])if(process.env[k])childEnv[k]=process.env[k];
@@ -63,7 +63,7 @@ async function spawnOwned(phase,port){assert.equal(owned,null);ordinaryFile(help
  const pid=await bounded(Promise.race([pidReady,completion.then(()=>{throw Error('helper terminated before owned PID')} )]),6000);assert.ok(Number.isInteger(pid)&&pid>0);return o;}
 async function waitOwned(o,ms){const result=await bounded(o.completion,ms);assert.equal(o,owned);assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.code,0);assert.match(o.proof(),/^OWNED_PID=\d+\r?\nOWNED_TREE_CLEAN\r?\n$/);owned=null;}
 function cleanupOwned(){if(!owned)return true;const {child}=owned;try{if(child.exitCode===null&&child.signalCode===null)child.kill();}catch{}return false; /* forced or uncertain is never proof */}
-async function install(prefix){mark(prefix+'_INSTALL_START');if(prefix==='LEGACY')verifyHash(legacyArtifact,LEGACY_SHA,LEGACY_BYTES);else verifyHash(candidateArtifact,candidateSha);const c=await spawnOwned(prefix==='LEGACY'?'legacy-install':'candidate-install');await waitOwned(c,102000);mark(prefix+'_INSTALL_EXIT');ordinaryDir(target);}
+async function install(prefix){mark(prefix+'_INSTALL_START');if(prefix==='LEGACY')verifyHash(legacyArtifact,LEGACY_SHA,LEGACY_BYTES);else verifyHash(candidateArtifact,candidateSha,CANDIDATE_BYTES);const c=await spawnOwned(prefix==='LEGACY'?'legacy-install':'candidate-install');await waitOwned(c,102000);mark(prefix+'_INSTALL_EXIT');ordinaryDir(target);}
 function listen(s){return bounded(new Promise((resolve,reject)=>{s.once('error',reject);s.listen({host:'127.0.0.1',port:0,exclusive:true},()=>resolve(s.address().port));}),5000);}
 async function unusedPort(){const s=net.createServer();const p=await listen(s);await bounded(new Promise((r,j)=>s.close(e=>e?j(e):r())),5000);return p;}
 async function verifyListener(o,port){const code=`$a=@(Get-NetTCPConnection -State Listen -LocalPort ([int]$env:TB_GATE_PORT) -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort,OwningProcess); ConvertTo-Json -InputObject $a -Compress`;
