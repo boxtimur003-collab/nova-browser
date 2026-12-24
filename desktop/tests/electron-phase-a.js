@@ -23,12 +23,12 @@ assert.equal(fs.realpathSync.native(qaRoot).toLowerCase(),path.join(fs.realpathS
 mark('SYNTHETIC_ROOT');
 // Observe the exact handler's result and native events, without changing its
 // arguments, ownership/focus checks or result. No query, URL or IDs logged.
-let diagBudget=64,findDiag=false;
+let diagBudget=64,findDiag=false,findZeroAccepted=false,findZeroFinal=false;
 function diag(code){if(diagBudget-->0)output('PHASE_A_DIAG_'+code);}
 function observeIpc(channel,out){
  if(!findDiag)return;
  if(channel==='guest:active')diag(out===true?'IPC_ACTIVE_ACCEPTED':'IPC_ACTIVE_DENIED');
- else if(channel==='guest:find')diag(Number.isSafeInteger(out)&&out>0?'IPC_FIND_ACCEPTED':'IPC_FIND_DENIED');
+ else if(channel==='guest:find'){if(out===0){findZeroAccepted=true;diag('IPC_FIND_ZERO_ACCEPTED');}else diag(Number.isSafeInteger(out)&&out>0?'IPC_FIND_ACCEPTED':'IPC_FIND_DENIED');}
 }
 const register=ipcMain.handle.bind(ipcMain);
 ipcMain.handle=(channel,handler)=>{
@@ -102,12 +102,14 @@ async function run(){
  wc.on('found-in-page',(_event,result)=>{
   if(!findDiag)return;
   if(result?.finalUpdate!==true){diag('NATIVE_RESULT_PARTIAL');return;}
+  if(result.requestId===0){findZeroFinal=true;diag('NATIVE_RESULT_ZERO_FINAL');}
   if(!Number.isSafeInteger(result.matches)||result.matches<0){diag('NATIVE_RESULT_INVALID_MATCHES');return;}
   if(result.matches===0){diag('NATIVE_RESULT_FINAL_ZERO');return;}
   diag(Number.isSafeInteger(result.activeMatchOrdinal)&&result.activeMatchOrdinal>=1&&result.activeMatchOrdinal<=result.matches?'NATIVE_RESULT_FINAL_ORDINAL_VALID':'NATIVE_RESULT_FINAL_ORDINAL_INVALID');
  });
  mark('FIND_MENU_VISIBILITY');await checked(()=>find('Find menu'));await safeSnapshot();
  mark('FIND_FIRST_NATIVE_RESULT');await checked(()=>query('SYNTHETIC_FIND_TOKEN','1 из 3'));await safeSnapshot();
+ assert.equal(findZeroAccepted,true);assert.equal(findZeroFinal,true);mark('ZERO_NATIVE_REQUEST_CONFIRMED');
  mark('FIND_NEXT_NATIVE_RESULT');await checked(async()=>{await ui("document.querySelector('#find-next').click()");await until(async()=>await count()==='2 из 3','native next')});
  mark('FIND_PREV_NATIVE_RESULT');await checked(async()=>{await ui("document.querySelector('#find-prev').click()");await until(async()=>await count()==='1 из 3','native previous')});
  mark('FIND_NO_MATCH_NATIVE_RESULT');await checked(()=>query('TOKEN_NOT_PRESENT','Нет совпадений'));

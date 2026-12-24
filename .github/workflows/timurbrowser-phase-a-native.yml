@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-phase-a:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-phase-a-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == '39276d953b0f32137f3b140b8d33be0c104b75ae'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-phase-a-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == '424822a21d42bb9231dbc9bf2571da7761767d5a'
     runs-on: windows-latest
     timeout-minutes: 14
     defaults:
@@ -16,27 +16,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 4
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
-      - name: Verify exact reviewed one-shot diagnostic lineage and source
+      - name: Verify exact one-shot corrected product tree and prior diagnostic lineage
         shell: pwsh
         run: |
           if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1'){throw 'Disposable exact Windows first attempt only'}
-          if((git rev-parse 'HEAD^1') -ne 'c7d306fc75db720a3d83a79c18509d91b2d1202d' -or (git rev-parse 'HEAD^1^{tree}') -ne '4c4db065941e5904851012457effafae2a790d0e'){throw 'Exact reviewed diagnostic parent mismatch'}
-          if((git rev-parse 'HEAD~2') -ne '39276d953b0f32137f3b140b8d33be0c104b75ae' -or (git rev-parse 'HEAD~2^{tree}') -ne '5de2abd84b2290aef9703deb1cb24c4e92f63fac'){throw 'Prior remote QA checkpoint mismatch'}
-          if((git rev-parse 'HEAD~3') -ne 'f0c9466ecee68dc368162b72366679f998a35902' -or (git rev-parse 'HEAD~3^{tree}') -ne 'f172c2de462f9058a4b60c8d89ca27732fd62ec1'){throw 'Exact Phase A source mismatch'}
-          $activation=@(git diff --name-only 'HEAD^1' HEAD)
-          if($activation.Count -ne 1 -or $activation[0] -ne '.github/workflows/timurbrowser-phase-a-native.yml'){throw 'Activation must change workflow only'}
-          $diagnostic=@(git diff --name-only 'HEAD~2' 'HEAD^1' | Sort-Object)
-          $expectedDiagnostic=@(@('.github/workflows/timurbrowser-phase-a-native.yml','desktop/tests/electron-phase-a.js') | Sort-Object)
-          if((Compare-Object $diagnostic $expectedDiagnostic) -or $diagnostic.Count -ne $expectedDiagnostic.Count){throw 'Reviewed diagnostic source mismatch'}
+          if((git rev-parse 'HEAD^1') -ne '8ec87a6dec6dc35e4489f2e74b05bdeae06662a4' -or (git rev-parse 'HEAD^1^{tree}') -ne 'e4b4e9458fe07d121727cc59bcf0eeff0358162a'){throw 'Exact ID0 source overlay mismatch'}
+          if((git rev-parse 'HEAD~2') -ne '424822a21d42bb9231dbc9bf2571da7761767d5a' -or (git rev-parse 'HEAD~2^{tree}') -ne 'a2b62d6594fc61bee75b9e02009e6cb3e95f5ee4'){throw 'Prior reviewed diagnostic lineage mismatch'}
           if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
-          $actual=@(git diff --name-only 'HEAD~3' HEAD | Sort-Object)
+          $source=@(git diff --name-only 'HEAD~2' 'HEAD^1' | Sort-Object)
+          $sourceAllowed=@(@('desktop/main.js','desktop/renderer/app.js','desktop/tests/main-harness.test.js') | Sort-Object)
+          if((Compare-Object $source $sourceAllowed) -or $source.Count -ne $sourceAllowed.Count){throw 'Unexpected source correction diff'}
+          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
           $allowed=@(@('.github/workflows/timurbrowser-phase-a-native.yml','desktop/tests/electron-phase-a.js') | Sort-Object)
           if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          # Compute product-only tree using a separate disposable index, never edit checkout files.
+          $index=Join-Path $env:RUNNER_TEMP ('tb-id0-proof-'+[Guid]::NewGuid().ToString('N'))
+          if(Test-Path -LiteralPath $index){throw 'Unexpected proof index exists'}
+          if($env:GIT_INDEX_FILE){throw 'Unexpected index override'}
+          $env:GIT_INDEX_FILE=$index
+          try {
+            git read-tree HEAD
+            if($LASTEXITCODE -ne 0){throw 'Proof index read failed'}
+            Push-Location (git rev-parse --show-toplevel)
+            try {
+              git update-index --force-remove .github/workflows/timurbrowser-phase-a-native.yml desktop/tests/electron-phase-a.js
+              if($LASTEXITCODE -ne 0){throw 'Proof index exclusion failed'}
+              $product=(git write-tree)
+              if($LASTEXITCODE -ne 0 -or $product -ne '9c653c8aa2f5928e0e326283259ebdaef7733fc1'){throw 'Exact corrected product tree mismatch'}
+            } finally { Pop-Location }
+          } finally {
+            Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
+            if(Test-Path -LiteralPath $index){Remove-Item -LiteralPath $index -Force}
+          }
+          Write-Output 'ID0_EXACT_CORRECTED_PRODUCT_TREE'
           node --check tests/electron-phase-a.js
           if($LASTEXITCODE -ne 0){throw 'Phase A fixture syntax'}
       - run: npm ci
