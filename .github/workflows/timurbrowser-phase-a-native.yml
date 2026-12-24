@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-phase-a:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-phase-a-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == '424822a21d42bb9231dbc9bf2571da7761767d5a'
+    if: false # Local navigation diagnostic only; no native retry without separate review and authorization.
     runs-on: windows-latest
     timeout-minutes: 14
     defaults:

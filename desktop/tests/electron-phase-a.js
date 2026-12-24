@@ -45,8 +45,10 @@ app.setPath('appData',qaRoot);
 app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('host-resolver-rules','MAP * ~NOTFOUND, EXCLUDE 127.0.0.1');
 assert.equal(app.commandLine.hasSwitch('no-sandbox'),false);
-let offline=true,offlineRequests=0,rapidRequests=0;
+let offline=true,offlineRequests=0,rapidRequests=0,pageRequested=false,pageResponseFinished=false;
 let server;server=http.createServer((req,res)=>{
+ if(req.url==='/health'){res.writeHead(200,{'Content-Type':'text/plain','Cache-Control':'no-store'});res.end('SYNTHETIC_HTTP_READY');return;}
+ if(req.url==='/page'){pageRequested=true;res.once('finish',()=>{pageResponseFinished=true;});}
  if(req.url==='/rapid-a'){
   const n=++rapidRequests;setTimeout(()=>{if(res.destroyed)return;if(n===1){res.destroy();return;}res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end('<title>Rapid current A</title><p>Current local response</p>');},n===1?600:250);return;
  }
@@ -69,6 +71,13 @@ async function run(){
  await until(()=>ui("!!document.querySelector('.tab.active')"),'chrome');
  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
  const base='http://127.0.0.1:'+server.address().port;
+ // Verify only the local synthetic fixture, independent from guest navigation.
+ let health='';
+ const ready=await new Promise((resolve,reject)=>{
+  const req=http.get(base+'/health',res=>{res.setEncoding('utf8');res.on('data',x=>{health+=x;if(health.length>64)req.destroy(Error('fixture response bound'));});res.on('end',()=>resolve(res.statusCode===200&&health==='SYNTHETIC_HTTP_READY'));});
+  req.on('error',reject);req.setTimeout(3000,()=>req.destroy(Error('fixture health timeout')));
+ });
+ diag(ready?'FIXTURE_HTTP_READY':'FIXTURE_HTTP_NOT_READY');assert.equal(ready,true);
  const guest=()=>until(async()=>{const id=await ui("document.querySelector('webview.active')?.getWebContentsId()");const wc=webContents.fromId(id);return wc&&!wc.isDestroyed()&&wc.getURL()?wc:null;},'active guest');
  async function go(url){
   await ui(`{const a=document.querySelector('#addr');a.focus();a.value=${JSON.stringify(url)};a.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));}`);
@@ -97,7 +106,56 @@ async function run(){
  }
  const find=async label=>{await ui("document.querySelector('#mainmenu').click();[...document.querySelectorAll('.menu button')].find(x=>x.textContent.trim()==='Найти на странице').click()");await until(()=>visible('#find-panel'),label);};
  const query=async(q,expected)=>{await ui(`{const f=document.querySelector('#find-input');f.focus();f.value=${JSON.stringify(q)};f.dispatchEvent(new Event('input',{bubbles:true}));}`);await until(async()=>await count()===expected,'native count '+expected);};
- mark('REAL_WINDOW_AND_GUEST');await go(base+'/page');const wc=await guest();await until(()=>!wc.isLoading()&&wc.getURL()===base+'/page','committed page');
+ mark('REAL_WINDOW_AND_GUEST');
+ // Restricted categorical observation; no raw URL/path/query/error/ID is
+ // recorded. This attaches before the existing go() without waiting for a
+ // different startup milestone or altering the loadURL result.
+ const target=base+'/page';
+ const init=await ui(`(()=>{
+  const t=cur(),wv=t?.wv;const target=${JSON.stringify(target)};
+  if(!wv)return false;const rows=[],listeners=[];let originalLoad=null,wrappedLoad=null;
+  const cat=value=>value===target?'TARGET':!value?'NONE':typeof value==='string'&&value.startsWith('file:')?'LOCAL_START':typeof value==='string'&&value.startsWith('http://127.0.0.1:')?'LOOPBACK_OTHER':'OTHER';
+  const flag=(value,yes,no)=>value?yes:no;
+  const snapshot=()=>{
+   const tab=cur();let actual='UNAVAILABLE';try{actual=cat(wv.getURL())}catch{}
+   return [flag(tab?.ready,'READY','NOT_READY'),flag(tab?.mainPending,'PENDING','NOT_PENDING'),flag(tab?.failed,'FAILED','NOT_FAILED'),flag(tab?.explicitLoadGeneration===tab?.navGeneration,'EXPLICIT_CURRENT','EXPLICIT_OTHER'),cat(tab?.url),cat(tab?.committedUrl),cat(tab?.attemptedUrl),cat(tab?.expectedStart),actual].join('_');
+  };
+  const emit=(event,detail='NONE')=>{if(rows.length<40)rows.push(event+'_'+detail+'_'+snapshot());};
+  // Existing product handlers run first, so these snapshots reflect real
+  // post-handler state at each native event.
+  for(const name of ['dom-ready','did-start-navigation','did-redirect-navigation','did-navigate','did-navigate-in-page','did-fail-load','did-start-loading','did-stop-loading']){
+   const listen=e=>{const frame=e.isMainFrame===true?'MAIN':e.isMainFrame===false?'SUB':'UNKNOWN';const error=e.errorCode===-3?'ABORTED':Number.isInteger(e.errorCode)&&e.errorCode<0?'NEGATIVE_OTHER':'NO_ERROR';emit(name.toUpperCase().replaceAll('-','_'),frame+'_'+error+'_'+cat(e.validatedURL||e.url));};wv.addEventListener(name,listen);listeners.push([name,listen]);
+  }
+  try{
+   const load=wv.loadURL;originalLoad=load;
+   wrappedLoad=function(...args){
+    emit('LOAD_CALL',cat(args[0]));
+    let result;try{result=load.apply(this,args);}catch(e){emit('LOAD_SYNC_THROW');throw e;}
+    Promise.resolve(result).then(()=>{emit('PROMISE_RESOLVE_BEFORE_PRODUCT');queueMicrotask(()=>emit('PROMISE_RESOLVE_AFTER_PRODUCT'));},e=>{emit('PROMISE_REJECT_BEFORE_PRODUCT',e?.code==='ERR_ABORTED'||e?.errno===-3?'ABORTED':'OTHER');queueMicrotask(()=>emit('PROMISE_REJECT_AFTER_PRODUCT'));});
+    return result;
+   };
+   wv.loadURL=wrappedLoad;emit(wv.loadURL===wrappedLoad?'PROMISE_OBSERVER_READY':'PROMISE_OBSERVER_UNAVAILABLE');
+  }catch{emit('PROMISE_OBSERVER_UNAVAILABLE');}
+  emit('BEFORE_GO');
+  window.__qaInitialNav=()=>{const out={rows:[...rows],state:snapshot(),ok:cur()?.ready===true&&!cur()?.mainPending&&!cur()?.failed&&cur()?.committedUrl===target};for(const [name,fn] of listeners)wv.removeEventListener(name,fn);try{if(wrappedLoad&&wv.loadURL===wrappedLoad)wv.loadURL=originalLoad;}catch{}delete window.__qaInitialNav;return out;};
+  return true;
+ })()`);
+ assert.equal(init,true);
+ await go(target);const wc=await guest();
+ try{await until(()=>!wc.isLoading()&&wc.getURL()===target,'committed page');}
+ finally{
+  mark('INITIAL_NAV_COMMIT_DIAGNOSTIC');
+  diag(pageRequested?'FIXTURE_PAGE_REQUESTED':'FIXTURE_PAGE_NOT_REQUESTED');
+  diag(pageResponseFinished?'FIXTURE_PAGE_RESPONSE_FINISHED':'FIXTURE_PAGE_RESPONSE_NOT_FINISHED');
+  diag(!wc.isLoading()&&wc.getURL()===target?'NATIVE_FINAL_TARGET':'NATIVE_FINAL_NOT_TARGET');
+  const report=await ui('window.__qaInitialNav()');
+  // Renderer returns only our synthetic categories, bounded again here.
+  const safe=x=>typeof x==='string'&&x.length<=200&&/^[A-Z_]+$/.test(x);
+  for(const row of report.rows.slice(0,40))if(safe(row))output('PHASE_A_NAV_DIAG_'+row);
+  if(safe(report.state))diag('NAV_FINAL_STATE_'+report.state);
+  diag(report.ok===true?'RENDERER_COMMITTED_TARGET':'RENDERER_NOT_COMMITTED_TARGET');
+  assert.equal(report.ok,true);
+ }
  findDiag=true;
  wc.on('found-in-page',(_event,result)=>{
   if(!findDiag)return;
