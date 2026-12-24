@@ -78,17 +78,19 @@ async function run(){
  await until(()=>blockedDownload,'HTTP download rejected');
  console.log('PASS actual insecure-origin permission and download denial');
  await mode('Инкогнито','incognito');const priv1=await navigate(fixture);
- assert.notEqual(priv1.session,normal.session);
+ const privSession=priv1.session; // capture while guest is live
+ assert.notEqual(privSession,normal.session);
  assert.equal(await priv1.executeJavaScript("localStorage.getItem('test-marker')"),null);
  assert.equal(await priv1.executeJavaScript("document.cookie.includes('fixture=normal')"),false);
  await priv1.executeJavaScript("localStorage.setItem('test-marker','incognito')");
  await mode('Инкогнито','incognito');const priv2=await navigate(fixture);
- assert.equal(priv2.session,priv1.session);
+ assert.equal(priv2.session,privSession);
  assert.equal(await priv2.executeJavaScript("localStorage.getItem('test-marker')"),'incognito');
+ console.log('PASS actual shared incognito session and synthetic storage marker');
  await ui("[...document.querySelectorAll('.tab.incognito .tx')].forEach(b=>b.click())");
  await until(()=>ui("document.querySelectorAll('.tab.incognito').length===0"),'close last private tabs');
  await mode('Инкогнито','incognito');const priv3=await navigate(fixture);
- assert.notEqual(priv3.session,priv1.session);
+ assert.notEqual(priv3.session,privSession);
  assert.equal(await priv3.executeJavaScript("localStorage.getItem('test-marker')"),null);
  console.log('PASS actual profile storage isolation and fresh private session');
  await mode('Новый профиль Ultra','ultra');const ultra=await navigate(fixture);
@@ -110,4 +112,4 @@ async function run(){
  finish(0);
 }
 require('../main.js');
-app.whenReady().then(()=>run()).catch(e=>{console.error('Runtime QA failed:',e.message);finish(1);});
+app.whenReady().then(()=>run()).catch(e=>{console.error('Runtime QA failed:',e.stack||e.message);finish(1);});
