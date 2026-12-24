@@ -1,0 +1,42 @@
+# QA-only: exact Phase A source, disposable Windows and synthetic profile.
+name: TimurBrowser Phase A native (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-phase-a-native-dec24']
+permissions:
+  contents: read
+jobs:
+  native-phase-a:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-phase-a-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 14
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact Phase A source parent and only two QA files
+        shell: pwsh
+        run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1'){throw 'Disposable exact Windows first attempt only'}
+          if((git rev-parse 'HEAD^1') -ne 'f0c9466ecee68dc368162b72366679f998a35902' -or (git rev-parse 'HEAD^1^{tree}') -ne 'f172c2de462f9058a4b60c8d89ca27732fd62ec1'){throw 'Exact Phase A source mismatch'}
+          if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
+          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
+          $allowed=@(@('.github/workflows/timurbrowser-phase-a-native.yml','desktop/tests/electron-phase-a.js') | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          node --check tests/electron-phase-a.js
+          if($LASTEXITCODE -ne 0){throw 'Phase A fixture syntax'}
+      - run: npm ci
+      - run: npm test
+      - name: Actual native Find, retry, rapid navigation and ordinary reopen
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          & '.\node_modules\.bin\electron.cmd' 'tests/electron-phase-a.js'
+          if($LASTEXITCODE -ne 0){throw 'Exact isolated Phase A failed; no retry'}
