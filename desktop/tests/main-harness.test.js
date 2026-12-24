@@ -38,13 +38,13 @@ function harness(fixture,config={}){
   setDevicePermissionHandler(h){this.device=h;}setDisplayMediaRequestHandler(h){this.capture=h;}
   async clearStorageData(){} async clearCache(){} async clearHostResolverCache(){} async clearAuthCache(){}
  }
- const native={answer:1,save:null,prompts:[],downloads:[],encryption:false,failWrite:false,failExpected:false};
+ const native={answer:1,save:null,prompts:[],downloads:[],encryption:false,failWrite:false,failExpected:false,failEncrypt:false,failDecrypt:false,ciphers:new Map(),encryptCount:0};
  const electron={app,BrowserWindow:BW,ipcMain:{handle:(c,h)=>handlers.set(c,h)},session:{fromPartition:p=>{if(!parts.has(p))parts.set(p,new Session());return parts.get(p);}},
-  safeStorage:{isEncryptionAvailable:()=>native.encryption,getSelectedStorageBackend:()=> 'basic_text',decryptString:()=> 'synthetic-only'},dialog:{showErrorBox:(title,message)=>startup.errors.push({title,message}),showMessageBox:async(_w,d)=>{native.prompts.push(d.message);if(native.gate)await native.gate;return {response:native.answer};},showSaveDialogSync:(_w,o)=>{native.downloads.push(o);return native.save;}},
+  safeStorage:{isEncryptionAvailable:()=>native.encryption,getSelectedStorageBackend:()=> 'basic_text',encryptString:value=>{if(native.failEncrypt)throw Error('synthetic encryption failure');const token='opaque-test-cipher-'+(++native.encryptCount);native.ciphers.set(token,value);return Buffer.from(token);},decryptString:buffer=>{if(native.failDecrypt)throw Error('synthetic decryption failure');return native.ciphers.get(buffer.toString())??'synthetic-only';}},dialog:{showErrorBox:(title,message)=>startup.errors.push({title,message}),showMessageBox:async(_w,d)=>{native.prompts.push(d.message);if(native.gate)await native.gate;return {response:native.answer};},showSaveDialogSync:(_w,o)=>{native.downloads.push(o);return native.save;}},
   Menu:{setApplicationMenu(){},buildFromTemplate:()=>({popup(){}})},clipboard:{},webContents:{getAllWebContents:()=>guests,fromId:id=>guests.find(x=>x.id===id)}};
  const writes=[];const fakeFs={existsSync(){return false;},mkdirSync(){}};
  class FakeStore{read(){return fixture===undefined?undefined:JSON.parse(fixture);}checkExpected(){if(native.failExpected)throw Error('fixture changed');}write(v){if(native.failWrite)throw Error('fixture write failed');writes.push(JSON.stringify(v));}}
- const req=id=>id==='electron'?electron:id==='fs'?fakeFs:id==='./state-store'?{ProfileStore:FakeStore,selectLegacyRoot:()=>{if(config.badRoot)throw Error('fixture redirect');return {root:appPath,rootId:{}};},verifyLegacyRoot:()=>{startup.checks++;if(config.failCheck===startup.checks)throw Error('fixture changed');return true;}}:id==='./security'?require('../security'):id==='./renderer/themes'?require('../renderer/themes'):require(id);
+ const req=id=>id==='electron'?electron:id==='fs'?fakeFs:id==='./state-store'?{ProfileStore:FakeStore,selectLegacyRoot:()=>{if(config.badRoot)throw Error('fixture redirect');return {root:appPath,rootId:{}};},verifyLegacyRoot:()=>{startup.checks++;if(config.failCheck===startup.checks)throw Error('fixture changed');return true;}}:id==='./security'?require('../security'):id==='./renderer/themes'?require('../renderer/themes'):id==='./renderer/vault-fields'?require('../renderer/vault-fields'):require(id);
  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,'../main.js'),'utf8'),{require:req,__dirname:path.resolve(__dirname,'..'),console,Buffer,URL,setTimeout,clearTimeout,process:{platform:'win32'}},{filename:'main.js'});
  if(!windows.length)return {app,handlers,windows,startup,writes};
  const chrome=windows[0].webContents,evt={sender:chrome,senderFrame:chrome.mainFrame};
@@ -308,4 +308,60 @@ test('find native result ID zero is valid while negative, null or invalid IDs re
  wc.overrideFindId=0;assert.equal(h.call('guest:find',wc.id,'synthetic','initial',2,1),0);
  wc.emit('found-in-page',{}, {requestId:0,matches:2,activeMatchOrdinal:1,finalUpdate:true});
  assert.equal(h.chrome.sent.at(-1)[1].requestId,0);assert.equal(h.chrome.sent.at(-1)[1].generation,2);
+});
+
+test('manual vault requires confirmed unlocked trusted chrome, encrypts exact password and retains legacy',()=>{
+ const legacy={id:'legacy',origin:'http://old.test',username:'old',pw:'old-cipher',env:'legacy-env',extra:{keep:true},ts:7};
+ const h=harness(JSON.stringify({history:[],envs:[],vault:{items:[legacy],extra:'keep'}}));h.native.encryption=true;
+ const pass='  Synthetic Unicode 🔒 пароль  ';
+ assert.equal(h.call('vault:add','https://fixture.test','account',pass,true).reason,'locked');
+ assert.throws(()=>h.handlers.get('vault:add')({sender:{},senderFrame:h.chrome.mainFrame},'https://fixture.test','account',pass,true),/Непроверенный/);
+ assert.equal(h.call('vault:setPin','synthetic-pin'),true);
+ assert.equal(h.call('vault:add','https://fixture.test','account',pass,false).reason,'confirmation');
+ assert.equal(h.call('vault:add','https://fixture.test/path','account',pass,true).reason,'origin');
+ assert.equal(h.call('vault:add','https://fixture.test','account','',true).reason,'password');
+ assert.equal(h.native.encryptCount,0);
+ assert.equal(h.call('vault:add','HTTPS://FIXTURE.TEST:443/','account',pass,true).ok,true);
+ const stored=JSON.parse(h.writes.at(-1));assert.deepEqual(stored.vault.items[0],legacy);assert.equal(stored.vault.extra,'keep');
+ assert.equal(stored.vault.items[1].origin,'https://fixture.test');assert.ok(stored.vault.items[1].pw);assert.ok(!h.writes.at(-1).includes(pass));
+ const entries=h.call('vault:list');const added=entries[1];assert.equal(added.modifiable,true);assert.ok(!Object.hasOwn(added,'pw'));assert.ok(!Object.hasOwn(added,'password'));
+ assert.equal(h.call('vault:reveal',added.id,added.revision),pass);
+ assert.equal(h.call('vault:add','https://fixture.test','account','another synthetic',true).reason,'duplicate');assert.equal(h.native.encryptCount,1);
+ assert.equal(h.call('vault:edit',added.id,added.revision,'https://fixture.test','account','replacement',false).reason,'confirmation');
+ assert.equal(h.call('vault:edit',added.id,added.revision,'https://fixture.test','account','replacement',true).ok,true);
+ assert.equal(h.call('vault:reveal',added.id,added.revision),null); // stale metadata cannot target newer record
+ const latest=h.call('vault:list')[1];assert.equal(h.call('vault:reveal',latest.id,latest.revision),'replacement');
+ assert.equal(h.call('vault:remove',latest.id,latest.revision,false),false);
+ assert.equal(h.call('vault:remove',latest.id,added.revision,true),false);
+ assert.equal(h.call('vault:remove',latest.id,latest.revision,true),true);
+ assert.deepEqual(JSON.parse(h.writes.at(-1)).vault.items,[legacy]);
+});
+test('manual vault rejects encryption/storage failure, blur/hide and ambiguous legacy IDs without mutating data',()=>{
+ const legacy={id:'legacy',origin:'https://old.test',username:'old',pw:'old-cipher',env:'preserve',extra:42,ts:7};
+ const h=harness(JSON.stringify({history:[],envs:[],vault:{items:[legacy]}}));h.native.encryption=true;assert.equal(h.call('vault:setPin','synthetic-pin'),true);const old=h.call('vault:list')[0];const count=h.writes.length;
+ h.native.failEncrypt=true;assert.equal(h.call('vault:edit',old.id,old.revision,'https://new.test','new','secret',true).reason,'encryption');assert.equal(h.writes.length,count);
+ h.native.failEncrypt=false;h.native.failDecrypt=true;assert.equal(h.call('vault:reveal',old.id,old.revision),null);h.native.failDecrypt=false;
+ h.win.emit('hide');assert.equal(h.call('vault:add','https://new.test','','secret',true).reason,'locked');assert.equal(h.call('vault:unlock','synthetic-pin'),true);
+ h.win.visible=false;assert.equal(h.call('vault:edit',old.id,old.revision,'https://new.test','new','secret',true).reason,'locked');h.win.visible=true;
+ h.native.failWrite=true;assert.equal(h.call('vault:edit',old.id,old.revision,'https://new.test','new','secret',true).reason,'storage');assert.equal(h.writes.length,count);assert.deepEqual(JSON.parse(h.writes.at(-1)).vault.items,[legacy]);assert.equal(h.call('vault:status').available,false);
+ const dup=harness(JSON.stringify({history:[],envs:[],vault:{items:[legacy,{...legacy,username:'other'}]}}));dup.native.encryption=true;assert.equal(dup.call('vault:setPin','synthetic-pin'),true);
+ const list=dup.call('vault:list');assert.equal(list.length,2);assert.ok(list.every(x=>x.modifiable===false&&x.id===null));
+ assert.equal(dup.call('vault:reveal','legacy',0),null);assert.equal(dup.call('vault:remove','legacy',0,true),false);assert.equal(dup.call('vault:edit','legacy',0,'https://new.test','a','secret',true).reason,'stale');
+ assert.equal(JSON.parse(dup.writes.at(-1)).vault.items.length,2);
+});
+test('manual vault cap protects legacy records and allows explicit edit preserving other metadata',()=>{
+ const entries=Array.from({length:1000},(_,i)=>({id:'id'+i,origin:'https://old.test',username:'account'+i,pw:'old-cipher',env:'preserve',extra:7}));
+ const h=harness(JSON.stringify({history:[],envs:[],vault:{items:entries}}));h.native.encryption=true;assert.equal(h.call('vault:setPin','synthetic-pin'),true);
+ assert.equal(h.call('vault:add','https://new.test','new','secret',true).reason,'capacity');
+ const item=h.call('vault:list')[0];assert.equal(h.call('vault:edit',item.id,item.revision,'https://old.test','account0','secret',true).ok,true);
+ const saved=JSON.parse(h.writes.at(-1)).vault.items;
+ assert.equal(saved.length,1000);assert.equal(saved[0].env,'preserve');assert.equal(saved[0].extra,7);assert.deepEqual(saved[1],entries[1]);
+});
+
+test('malformed legacy site with embedded credentials is preserved but never exposed or mutable',()=>{
+ const bad={id:'bad',origin:'https://old-user:old-secret@old.test/path?q=hidden',username:'old',pw:'cipher'};
+ const h=harness(JSON.stringify({history:[],envs:[],vault:{items:[bad]}}));h.native.encryption=true;assert.equal(h.call('vault:setPin','synthetic-pin'),true);
+ const item=h.call('vault:list')[0];assert.equal(item.modifiable,false);assert.equal(item.origin,'');assert.equal(item.id,null);assert.ok(!JSON.stringify(item).includes('old-secret'));
+ assert.equal(h.call('vault:reveal','bad',0),null);assert.equal(h.call('vault:remove','bad',0,true),false);
+ assert.deepEqual(JSON.parse(h.writes.at(-1)).vault.items,[bad]);
 });
