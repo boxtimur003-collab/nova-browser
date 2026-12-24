@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-phase-a:
-    if: false # Local navigation diagnostic only; no native retry without separate review and authorization.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-phase-a-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == 'dae2753dba8d4f64e96ba942d96e6da9b426de6f'
     runs-on: windows-latest
     timeout-minutes: 14
     defaults:
@@ -21,18 +21,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
-      - name: Verify exact one-shot corrected product tree and prior diagnostic lineage
+      - name: Verify exact one-shot navigation diagnostic parent and product tree
         shell: pwsh
         run: |
           if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1'){throw 'Disposable exact Windows first attempt only'}
-          if((git rev-parse 'HEAD^1') -ne '8ec87a6dec6dc35e4489f2e74b05bdeae06662a4' -or (git rev-parse 'HEAD^1^{tree}') -ne 'e4b4e9458fe07d121727cc59bcf0eeff0358162a'){throw 'Exact ID0 source overlay mismatch'}
-          if((git rev-parse 'HEAD~2') -ne '424822a21d42bb9231dbc9bf2571da7761767d5a' -or (git rev-parse 'HEAD~2^{tree}') -ne 'a2b62d6594fc61bee75b9e02009e6cb3e95f5ee4'){throw 'Prior reviewed diagnostic lineage mismatch'}
+          if((git rev-parse 'HEAD^1') -ne 'eba5b3a5ea527ea9803c468050beac45218efaa6' -or (git rev-parse 'HEAD^1^{tree}') -ne '95e6fc433a457e9605f990638e239fcf3aac35a9'){throw 'Exact navigation diagnostic parent mismatch'}
+          if((git rev-parse 'HEAD~2') -ne 'dae2753dba8d4f64e96ba942d96e6da9b426de6f' -or (git rev-parse 'HEAD~2^{tree}') -ne 'af01aab02ce555a6e9a2537d6fe03ea0e0a402c7'){throw 'Prior exact QA lineage mismatch'}
           if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
-          $source=@(git diff --name-only 'HEAD~2' 'HEAD^1' | Sort-Object)
-          $sourceAllowed=@(@('desktop/main.js','desktop/renderer/app.js','desktop/tests/main-harness.test.js') | Sort-Object)
-          if((Compare-Object $source $sourceAllowed) -or $source.Count -ne $sourceAllowed.Count){throw 'Unexpected source correction diff'}
-          $actual=@(git diff --name-only 'HEAD^1' HEAD | Sort-Object)
+          $diagnostic=@(git diff --name-only 'HEAD~2' 'HEAD^1' | Sort-Object)
           $allowed=@(@('.github/workflows/timurbrowser-phase-a-native.yml','desktop/tests/electron-phase-a.js') | Sort-Object)
+          if((Compare-Object $diagnostic $allowed) -or $diagnostic.Count -ne $allowed.Count){throw 'Unexpected diagnostic diff'}
+          $activation=@(git diff --name-only 'HEAD^1' HEAD)
+          if($activation.Count -ne 1 -or $activation[0] -ne '.github/workflows/timurbrowser-phase-a-native.yml'){throw 'Activation must change workflow only'}
+          $actual=@(git diff --name-only 'HEAD~2' HEAD | Sort-Object)
           if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
           # Compute product-only tree using a separate disposable index, never edit checkout files.
           $index=Join-Path $env:RUNNER_TEMP ('tb-id0-proof-'+[Guid]::NewGuid().ToString('N'))
