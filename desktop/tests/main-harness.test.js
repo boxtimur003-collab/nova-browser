@@ -9,21 +9,24 @@ const vm=require('node:vm');
 const fs=require('node:fs');
 const {pathToFileURL}=require('node:url');
 function harness(fixture,config={}){
+ let wcSeq=0;
  const app=new EventEmitter(),handlers=new Map(),parts=new Map(),guests=[],windows=[];
  const chromeFile=path.resolve(__dirname,'../renderer/index.html');
  const startFile=pathToFileURL(path.resolve(__dirname,'../renderer/start.html')).href;
  const appPath='/synthetic-only',startup={paths:[],locks:0,ready:0,errors:[],exits:[],checks:0};
  Object.assign(app,{requestSingleInstanceLock:()=>{startup.locks++;return !config.secondInstance;},setAppUserModelId(){},setName(){},setPath(k,v){startup.paths.push([k,v]);},whenReady:()=>({then(fn){startup.ready++;fn();}}),getVersion:()=> 'qa',getPath:()=>appPath,quit(){},exit(code){startup.exits.push(code);}});
  class WC extends EventEmitter{
-  constructor(s=null,type='webview'){super();this.session=s;this.type=type;this.url='https://a.test/p';this.mainFrame={url:this.url};this.focus=true;this.destroyed=false;}
+  constructor(s=null,type='webview'){super();this.id=++wcSeq;this.finds=[];this.stops=[];this.sent=[];this.session=s;this.type=type;this.url='https://a.test/p';this.mainFrame={url:this.url};this.focus=true;this.destroyed=false;}
   setWindowOpenHandler(h){this.popup=h;} setWebRTCIPHandlingPolicy(v){this.webrtc=v;} getType(){return this.type;} getURL(){return this.url;}
   isDestroyed(){return this.destroyed;} isFocused(){return this.focus;} close(){this.destroyed=true;}
-  send(){}
+  send(...args){this.sent.push(args);}
+  findInPage(query,opts){const id=this.finds.length+1;this.finds.push({query,opts,id});return id;}
+  stopFindInPage(action){this.stops.push(action);}
  }
  class BW extends EventEmitter{
-  constructor(options){super();this.options=options;this.webContents=new WC(null,'window');this.focus=true;windows.push(this);}
+  constructor(options){super();this.options=options;this.webContents=new WC(null,'window');this.focus=true;this.visible=true;windows.push(this);}
   setMenuBarVisibility(){} loadFile(f){this.webContents.url=pathToFileURL(f).href;this.webContents.mainFrame.url=this.webContents.url;}
-  isDestroyed(){return false;}isFocused(){return this.focus;}
+  isDestroyed(){return false;}isFocused(){return this.focus;}isVisible(){return this.visible;}
   static getAllWindows(){return windows;}
  }
  class Session extends EventEmitter{
@@ -35,7 +38,7 @@ function harness(fixture,config={}){
  const native={answer:1,save:null,prompts:[],downloads:[],encryption:false,failWrite:false,failExpected:false};
  const electron={app,BrowserWindow:BW,ipcMain:{handle:(c,h)=>handlers.set(c,h)},session:{fromPartition:p=>{if(!parts.has(p))parts.set(p,new Session());return parts.get(p);}},
   safeStorage:{isEncryptionAvailable:()=>native.encryption,getSelectedStorageBackend:()=> 'basic_text',decryptString:()=> 'synthetic-only'},dialog:{showErrorBox:(title,message)=>startup.errors.push({title,message}),showMessageBox:async(_w,d)=>{native.prompts.push(d.message);if(native.gate)await native.gate;return {response:native.answer};},showSaveDialogSync:(_w,o)=>{native.downloads.push(o);return native.save;}},
-  Menu:{setApplicationMenu(){},buildFromTemplate:()=>({popup(){}})},clipboard:{},webContents:{getAllWebContents:()=>guests}};
+  Menu:{setApplicationMenu(){},buildFromTemplate:()=>({popup(){}})},clipboard:{},webContents:{getAllWebContents:()=>guests,fromId:id=>guests.find(x=>x.id===id)}};
  const writes=[];const fakeFs={existsSync(){return false;},mkdirSync(){}};
  class FakeStore{read(){return fixture===undefined?undefined:JSON.parse(fixture);}checkExpected(){if(native.failExpected)throw Error('fixture changed');}write(v){if(native.failWrite)throw Error('fixture write failed');writes.push(JSON.stringify(v));}}
  const req=id=>id==='electron'?electron:id==='fs'?fakeFs:id==='./state-store'?{ProfileStore:FakeStore,selectLegacyRoot:()=>{if(config.badRoot)throw Error('fixture redirect');return {root:appPath,rootId:{}};},verifyLegacyRoot:()=>{startup.checks++;if(config.failCheck===startup.checks)throw Error('fixture changed');return true;}}:id==='./security'?require('../security'):require(id);
@@ -47,7 +50,7 @@ function harness(fixture,config={}){
   const ev={blocked:false,preventDefault(){this.blocked=true;}},wp={preload:'bad',preloadURL:'bad',nodeIntegration:true,webSecurity:false,allowRunningInsecureContent:true},params={partition,src,allowpopups:true};
   chrome.emit('will-attach-webview',ev,wp,params);
   if(ev.blocked)return {ev,wp,params};
-  const wc=new WC(parts.get(partition));guests.push(wc);app.emit('web-contents-created',{},wc);chrome.emit('did-attach-webview',{},wc);
+  const wc=new WC(parts.get(partition));wc.hostWebContents=chrome;guests.push(wc);app.emit('web-contents-created',{},wc);chrome.emit('did-attach-webview',{},wc);
   return {ev,wp,params,wc,s:parts.get(partition)};
  }
  return {app,handlers,parts,guests,chrome,call,attach,native,win:windows[0],chromeFile,startFile,writes,startup};
@@ -175,4 +178,54 @@ test('changed root before single-instance lock or ready and second instance neve
  const beforeLock=harness(undefined,{failCheck:2});assert.equal(beforeLock.startup.paths.length,1);assert.equal(beforeLock.startup.locks,0);assert.equal(beforeLock.windows.length,0);assert.deepEqual(beforeLock.startup.exits,[1]);
  for(const c of [{failCheck:3},{failCheck:4}]){const h=harness(undefined,c);assert.equal(h.windows.length,0);assert.deepEqual(h.startup.exits,[1]);}
  const second=harness(undefined,{secondInstance:true});assert.equal(second.startup.locks,1);assert.equal(second.windows.length,0);assert.equal(second.handlers.size,0);assert.deepEqual(second.startup.exits,[0]);assert.equal(second.startup.errors.length,0);
+});
+
+test('find IPC scopes active owned guest, native options, final IDs and lifecycle',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');h.call('session:prepare','nova-incog-123456abcdef','incognito');
+ const a=h.attach('persist:nova-main').wc,b=h.attach('nova-incog-123456abcdef').wc;
+ assert.throws(()=>h.handlers.get('guest:find')({sender:a,senderFrame:a.mainFrame},a.id,'token','initial',1),/Непроверенный/);
+ assert.equal(h.call('guest:find',a.id,'token','initial',1,1),null);
+ assert.equal(h.call('guest:active',a.id,true,1),true);
+ assert.equal(h.call('guest:active',b.id,'invalid',1),false);
+ assert.equal(h.call('guest:find',b.id,'token','initial',1,1),null);
+ a.hostWebContents=b;assert.equal(h.call('guest:find',a.id,'token','initial',1,1),null);a.hostWebContents=h.chrome;
+ for(const query of ['', 'x'.repeat(257),'t\x00'])assert.equal(h.call('guest:find',a.id,query,'initial',1,1),null);
+ h.win.visible=false;assert.equal(h.call('guest:find',a.id,'token','initial',1,1),null);h.win.visible=true;
+ h.win.focus=false;assert.equal(h.call('guest:find',a.id,'token','initial',1,1),null);h.win.focus=true;
+ assert.equal(h.call('guest:find',a.id,'token','initial',1,1),1);
+ assert.equal(a.finds[0].opts.findNext,true);assert.equal(a.finds[0].opts.forward,true);
+ assert.equal(h.call('guest:find',a.id,'token','next',2,1),null);
+ a.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:1,finalUpdate:false});
+ a.emit('found-in-page',{}, {requestId:2,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+ b.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+ assert.equal(h.chrome.sent.length,0);
+ a.emit('found-in-page',{}, {requestId:1,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+ assert.equal(h.chrome.sent[0][0],'find:result');assert.equal(h.chrome.sent[0][1].generation,1);
+ assert.equal(h.call('guest:find',a.id,'wrong','next',2,1),null);
+ assert.equal(h.call('guest:find',a.id,'token','prev',2,1),2);
+ assert.equal(a.finds[1].opts.findNext,false);assert.equal(a.finds[1].opts.forward,false);
+ a.emit('found-in-page',{}, {requestId:2,matches:3,activeMatchOrdinal:3,finalUpdate:true});
+ assert.equal(h.chrome.sent.at(-1)[1].index,3);
+ assert.equal(h.call('guest:active',b.id,true,1),true);assert.deepEqual(a.stops,['clearSelection']);
+ a.emit('found-in-page',{}, {requestId:2,matches:3,activeMatchOrdinal:1,finalUpdate:true});
+ assert.equal(h.chrome.sent.length,2);
+ assert.equal(h.call('guest:find',b.id,'private-token','initial',3,1),1);
+ b.emit('did-start-navigation',{isMainFrame:true,isSameDocument:false});
+ assert.deepEqual(b.stops,['clearSelection']);assert.equal(h.chrome.sent.at(-1)[0],'find:closed');assert.equal(h.chrome.sent.at(-1)[1].wcId,b.id);assert.equal(h.chrome.sent.at(-1)[1].epoch,1);
+ assert.equal(h.call('guest:find',b.id,'private-token','initial',4,1),null);
+ assert.equal(h.call('guest:active',b.id,true,2),true);assert.equal(h.call('guest:find',b.id,'private-token','initial',4,1),null);
+ assert.equal(h.call('guest:find',b.id,'private-token','initial',4,2),2);
+ assert.equal(h.call('guest:stop-find',b.id,1),false);assert.equal(b.stops.length,1);
+ assert.equal(h.call('guest:stop-find',b.id,2),true);assert.equal(b.stops.length,2);assert.equal(h.writes.length,0);
+});
+
+test('reopen accelerator is issued only from focused visible active guest',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');
+ const a=h.attach('persist:nova-main').wc,b=h.attach('persist:nova-main').wc;
+ assert.equal(h.call('guest:active',a.id,false,1),true);
+ const key={type:'keyDown',key:'T',control:true,shift:true};
+ const inactive=denyEvent();b.emit('before-input-event',inactive,key);assert.equal(inactive.blocked,false);assert.equal(h.chrome.sent.length,0);
+ const repeated=denyEvent();a.emit('before-input-event',repeated,{...key,isAutoRepeat:true});assert.equal(repeated.blocked,false);assert.equal(h.chrome.sent.length,0);
+ h.win.focus=false;const blurred=denyEvent();a.emit('before-input-event',blurred,key);assert.equal(blurred.blocked,false);h.win.focus=true;
+ const active=denyEvent();a.emit('before-input-event',active,key);assert.equal(active.blocked,true);assert.equal(h.chrome.sent[0][0],'cmd');assert.equal(h.chrome.sent[0][1],'reopen');
 });

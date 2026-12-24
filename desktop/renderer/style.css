@@ -100,3 +100,26 @@ label.chk{display:flex;gap:10px;align-items:flex-start;margin:14px 0;color:var(-
 @media (max-width:640px){#toolbar{padding:0 6px;gap:2px}.optional,#site-label{display:none}#addrbox{margin:0 3px;gap:2px;padding:0 3px}.icon-btn{width:31px;height:34px}#badge{max-width:85px}.tab{min-width:92px;width:104px;padding-left:7px;gap:3px}.brand img{width:23px;height:23px}#titlebar{padding-right:135px}#panel{width:calc(100% - 18px)}}
 @media (prefers-reduced-motion:no-preference){button,.tab{transition:background-color .12s,border-color .12s,color .12s}#toast{transition:opacity .15s}.tab .spin{animation:sp .9s linear infinite}}
 @media (prefers-reduced-motion:reduce){.tab .spin{animation:none}}
+
+/* chrome-owned persistent load failure, never an injected web page */
+#views.load-failed webview.active{visibility:hidden;pointer-events:none}
+#load-error{position:absolute;inset:0;display:grid;place-items:center;overflow:auto;padding:16px;background:var(--bg);z-index:2}
+#load-error[hidden]{display:none}
+.load-error-card{width:min(510px,100%);padding:26px 28px;border:1px solid var(--line);border-radius:13px;background:var(--surf);box-shadow:0 12px 25px rgba(0,0,0,.12)}
+.load-error-card h2{font-size:21px;margin:12px 0 8px;line-height:1.3}
+.load-error-card p{color:var(--dim);line-height:1.55;margin:6px 0}
+.load-error-icon{width:44px;height:44px;display:grid;place-items:center;border-radius:11px;color:#edaa58;background:rgba(237,170,88,.13)}
+.load-error-note{font-size:12px}
+.load-error-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+.load-error-actions button{min-height:40px}
+@media(max-width:600px){.load-error-card{padding:19px 16px}.load-error-card h2{font-size:18px}}
+
+:root[data-theme="light"] .load-error-icon{color:#995711;background:rgba(153,87,17,.10)}
+
+/* transient find-in-page chrome; no guest DOM injection */
+#find-panel{position:absolute;top:8px;right:9px;width:min(420px,calc(100% - 18px));z-index:4;display:flex;align-items:center;gap:4px;padding:7px;background:var(--bg2);border:1px solid var(--line);border-radius:11px;box-shadow:0 12px 25px rgba(0,0,0,.18)}
+#find-input{flex:1;min-width:0;height:34px;padding:0 8px;border:1px solid var(--line);border-radius:7px;background:var(--surf)}
+#find-input:focus{border-color:var(--acc)}
+#find-count{flex:0 1 auto;min-width:48px;max-width:145px;font-size:12px;color:var(--dim);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#find-panel .icon-btn{width:34px;height:34px;flex:none}
+@media(max-width:400px){#find-panel{flex-wrap:wrap;justify-content:flex-end}#find-input{flex:1 0 100%;height:38px}#find-count{margin-right:auto;max-width:calc(100% - 144px)}#find-panel .icon-btn{width:44px;height:44px}}

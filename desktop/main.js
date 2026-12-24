@@ -77,6 +77,23 @@ const prepared = new Map();
 const retiring = new Set();
 const pendingGuestSessions = new WeakMap();
 const guestModes = new WeakMap();
+const guestOwners = new WeakMap();
+const findStates = new WeakMap();
+let activeFindGuest=null,activeFindGuestId=null,activeFindEpoch=0,findPanelActive=false;
+function stopGuestFind(wc){
+  if(!wc||!findStates.has(wc))return;
+  findStates.delete(wc);
+  try{if(!wc.isDestroyed())wc.stopFindInPage('clearSelection');}catch{/* guest already gone */}
+}
+function closeGuestFind(wc,restore=false){
+  stopGuestFind(wc);
+  if(wc===activeFindGuest&&findPanelActive){findPanelActive=false;send('find:closed',{wcId:activeFindGuestId,epoch:activeFindEpoch,restore});}
+}
+function ownedGuest(id){
+  if(!Number.isSafeInteger(id)||id<=0||!win||win.isDestroyed())return null;
+  try{const wc=webContents.fromId(id);return wc&&!wc.isDestroyed()&&wc.getType()==='webview'&&guestModes.has(wc)&&guestOwners.get(wc)===win.webContents&&wc.hostWebContents===win.webContents?wc:null;}catch{return null;}
+}
+
 const permissionGrants = new WeakMap();
 let permissionPending = false;
 let downloadPending = false;
@@ -200,7 +217,7 @@ function createWindow() {
   });
   win.setMenuBarVisibility(false);
   win.on('blur',()=>{unlockedUntil=0;});
-  win.on('minimize',()=>{unlockedUntil=0;});
+  win.on('minimize',()=>{unlockedUntil=0;closeGuestFind(activeFindGuest);});
   win.once('ready-to-show', () => win.show());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
@@ -232,7 +249,7 @@ function createWindow() {
     if(pending>0)pendingGuestSessions.set(ses,pending);else pendingGuestSessions.delete(ses);
     const entry=[...prepared.entries()].find(([partition])=>session.fromPartition(partition)===ses);
     if(!entry||retiring.has(entry[0])){wc.close();return;}
-    guestModes.set(wc,entry[1]);
+    guestModes.set(wc,entry[1]);guestOwners.set(wc,win.webContents);
   });
 }
 
@@ -243,9 +260,26 @@ app.on('web-contents-created', (_e, wc) => {
   wc.setWebRTCIPHandlingPolicy('default_public_interface_only');
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   wc.on('did-start-navigation', (event, _url, isInPlace, isMainFrame) => {
-    if ((event.isMainFrame ?? isMainFrame) !== false && !(event.isSameDocument ?? isInPlace)) permissionGrants.delete(wc);
+    if((event.isMainFrame??isMainFrame)!==false){closeGuestFind(wc);if(!(event.isSameDocument??isInPlace))permissionGrants.delete(wc);}
   });
-  wc.on('destroyed', () => { permissionGrants.delete(wc); guestModes.delete(wc); });
+  wc.on('destroyed', () => {closeGuestFind(wc);if(activeFindGuest===wc){activeFindGuest=null;activeFindGuestId=null;activeFindEpoch=0;findPanelActive=false;}permissionGrants.delete(wc);guestModes.delete(wc);guestOwners.delete(wc);});
+  wc.on('found-in-page',(_event,result)=>{
+    const state=findStates.get(wc);
+    if(wc!==activeFindGuest||!findPanelActive||!state||!result?.finalUpdate||result.requestId!==state.requestId||!Number.isSafeInteger(result.matches)||result.matches<0)return;
+    const ordinal=result.matches===0?0:result.activeMatchOrdinal;
+    if(!Number.isSafeInteger(ordinal)||ordinal<0||ordinal>result.matches)return;
+    state.final=true;state.matches=result.matches;
+    send('find:result',{wcId:wc.id,generation:state.generation,epoch:state.epoch,requestId:state.requestId,matches:result.matches,index:ordinal});
+  });
+  wc.on('before-input-event',(event,input)=>{
+    if(wc!==activeFindGuest||!win?.isFocused()||!win.isVisible()||input.type!=='keyDown'||input.isAutoRepeat)return;
+    const key=String(input.key||'').toLowerCase();let command=null;
+    if(key==='t'&&(input.control||input.meta)&&input.shift&&!input.alt)command='reopen';
+    else if(key==='f'&&(input.control||input.meta)&&!input.alt&&!input.shift)command='find';
+    else if(findPanelActive&&!input.control&&!input.meta&&!input.alt&&key==='f3')command=input.shift?'findprev':'findnext';
+    else if(findPanelActive&&key==='escape'&&!input.control&&!input.meta&&!input.alt)command='findclose';
+    if(command){event.preventDefault();if(command==='findclose')closeGuestFind(wc,true);else send('cmd',command);}
+  });
   wc.on('will-attach-webview', (event) => event.preventDefault());
 
   const guard = (e, url) => { if (!allowedUrl(typeof url === 'string' ? url : e.url)) e.preventDefault(); };
@@ -282,9 +316,13 @@ function buildMenu() {
       { label: 'Инкогнито', accelerator: 'CmdOrCtrl+Shift+N', click: c('newincog') },
       { label: 'Ultra Incognito', accelerator: 'CmdOrCtrl+Shift+U', click: c('newultra') },
       { label: 'Закрыть вкладку', accelerator: 'CmdOrCtrl+W', click: c('close') },
+      { label: 'Вернуть закрытую обычную вкладку', accelerator: 'CmdOrCtrl+Shift+T', click: c('reopen') },
       { label: 'Следующая вкладка', accelerator: 'Ctrl+Tab', click: c('next') },
       { label: 'Предыдущая вкладка', accelerator: 'Ctrl+Shift+Tab', click: c('prev') },
       { label: 'Адресная строка', accelerator: 'CmdOrCtrl+L', click: c('addr') },
+      { label: 'Найти на странице', accelerator: 'CmdOrCtrl+F', click: c('find') },
+      { label: 'Следующее совпадение', accelerator: 'F3', click: c('findnext') },
+      { label: 'Предыдущее совпадение', accelerator: 'Shift+F3', click: c('findprev') },
       { label: 'Обновить', accelerator: 'CmdOrCtrl+R', click: c('reload') },
       { label: 'Назад', accelerator: 'Alt+Left', click: c('back') },
       { label: 'Вперёд', accelerator: 'Alt+Right', click: c('forward') },
@@ -311,6 +349,36 @@ chromeHandle('chrome:theme', (_event, theme) => {
   return true;
 });
 chromeHandle('app:info', () => ({ startUrl: START_URL, version: app.getVersion(), platform: process.platform, storageReadOnly }));
+
+// Search operates exclusively on the trusted chrome-selected attached guest.
+// Electron 45.8.2 maps findNext to Blink new_session (true only initially).
+chromeHandle('guest:active',(_e,id,open,epoch)=>{
+  if(typeof open!=='boolean'||(id===null&&open)||!Number.isSafeInteger(epoch)||epoch<0||open&&epoch===0)return false;
+  const wc=ownedGuest(id);if(id!==null&&!wc)return false;
+  if(wc!==activeFindGuest||open!==true||epoch!==activeFindEpoch)stopGuestFind(activeFindGuest);
+  activeFindGuest=wc;activeFindGuestId=wc?id:null;activeFindEpoch=epoch;findPanelActive=!!wc&&open===true;
+  return id===null?open===false:!!wc&&typeof open==='boolean';
+});
+chromeHandle('guest:stop-find',(_e,id,epoch)=>{
+  const wc=ownedGuest(id);if(!wc||!Number.isSafeInteger(epoch)||epoch<1)return false;
+  const state=findStates.get(wc);if(state&&state.epoch!==epoch)return false;
+  stopGuestFind(wc);return true;
+});
+chromeHandle('guest:find',(_e,id,query,direction,generation,epoch)=>{
+  const wc=ownedGuest(id);
+  if(!wc||wc!==activeFindGuest||!findPanelActive||epoch!==activeFindEpoch||!win.isVisible()||!win.isFocused()||
+    typeof query!=='string'||!query.length||query.length>256||/[\x00-\x1f\x7f]/u.test(query)||
+    !['initial','next','prev'].includes(direction)||!Number.isSafeInteger(generation)||generation<1)return null;
+  const existing=findStates.get(wc);
+  if(direction==='initial')stopGuestFind(wc);
+  else if(!existing||existing.query!==query||!existing.final||existing.matches<1)return null;
+  try{
+    const requestId=wc.findInPage(query,{forward:direction!=='prev',findNext:direction==='initial',matchCase:false});
+    if(!Number.isSafeInteger(requestId)||requestId<=0){wc.stopFindInPage('clearSelection');findStates.delete(wc);return null;}
+    findStates.set(wc,{query,generation,epoch,requestId,final:false,matches:0});return requestId;
+  }catch{try{wc.stopFindInPage('clearSelection');}catch{}findStates.delete(wc);return null;}
+});
+
 
 chromeHandle('session:prepare', (_e, partition, mode) => {
   if (retiring.has(partition) || partitionMode(partition) !== mode || (mode === 'ultra' && !data.envs.some(x => partition === 'persist:ultra-' + x.id))) throw Error('Непроверенная сессия');

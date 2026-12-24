@@ -4,6 +4,8 @@ const $ = (s, r = document) => r.querySelector(s);
 const h = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const I = {
+  reopen: '<path d="M4 10V4m0 6h6M4 10a8 8 0 1 1-1 6"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.3"/><path d="m15 15 5 5"/>',
   home: '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h5v-6h4v6h5V10"/>',
   mask: '<path d="M3 8c3-2 6-2 9 0 3-2 6-2 9 0v3c0 4-3 7-6 7-2 0-2-2-3-2s-1 2-3 2c-3 0-6-3-6-7z"/><circle cx="8" cy="11.5" r="1.4"/><circle cx="16" cy="11.5" r="1.4"/>',
   bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>',
@@ -43,11 +45,37 @@ const applyTheme=()=>{const theme=cfg.theme==='system'?(matchMedia('(prefers-col
 applyTheme();matchMedia('(prefers-color-scheme:light)').addEventListener('change',()=>{if(cfg.theme==='system')applyTheme();});
 const saveCfg = () => localStorage.setItem('nova.cfg', JSON.stringify(cfg));
 
-const MAX_TABS=24;
+const MAX_TABS=24,MAX_CLOSED_TABS=10;
+// Memory of explicitly closed ordinary pages only. Never serialize or send
+// this stack to main/guest processes; opening a page is a new user navigation.
+const closedOrdinary=[];let reopening=false,reopenContextEpoch=0;
+function rememberClosed(t){
+  if(S.hydrating||t.mode!=='normal'||!t.ready||t.mainPending||t.failed||isStart(t.committedUrl))return;
+  const url=safeWebUrl(t.committedUrl);if(!url)return;
+  closedOrdinary.push({url});
+  if(closedOrdinary.length>MAX_CLOSED_TABS)closedOrdinary.shift();
+}
+async function reopenClosed(){
+  if(activeModal||$('#overlay').classList.contains('on')||reopening||S.hydrating)return;
+  const entry=closedOrdinary.at(-1);
+  if(!entry){toast('Нет закрытых обычных вкладок');return;}
+  if(S.tabs.length+S.pendingTabs>=MAX_TABS){toast('Закройте одну из вкладок (максимум 24)');return;}
+  const url=safeWebUrl(entry.url);if(!url)return;
+  reopening=true;
+  const source=cur(),epoch=reopenContextEpoch;
+  const stillHere=()=>!activeModal&&!$('#overlay').classList.contains('on')&&!document.hidden&&cur()===source&&reopenContextEpoch===epoch&&closedOrdinary.includes(entry);
+  try{
+    const t=await openTab({mode:'normal',url,after:source,beforeCreate:stillHere});
+    if(!t)return;
+    const index=closedOrdinary.indexOf(entry);if(index>=0)closedOrdinary.splice(index,1);
+    if(cur()===t)$('#tabs .tab.active')?.focus();
+  }finally{reopening=false;}
+}
+
 const S = { tabs: [], active: null, seq: 0, pendingTabs:0, pendingPartitions:new Map(), hydrating:true, sessionReadOnly:false, info: null, incog: null, envs: [], panel: null, dl: new Map(), barTab: null };
 const cur = () => S.tabs.find((t) => t.id === S.active) || null;
 const startUrl = (mode) => `${S.info.startUrl}?mode=${mode}&se=${cfg.engine}&theme=${document.documentElement.dataset.theme||'dark'}`;
-const isStart = (u) => !u || u.startsWith(S.info.startUrl);
+const isStart = (u) => {if(!u)return true;try{const a=new URL(u),b=new URL(S.info.startUrl);return a.protocol===b.protocol&&a.host===b.host&&a.pathname===b.pathname;}catch{return false;}};
 
 function safeWebUrl(raw) {
   if(typeof raw!=='string'||raw.length>8192||raw.includes('\\')||/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(raw)) return null;
@@ -74,7 +102,7 @@ let activeModal=null, vaultEpoch=0;
 function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отмена', danger = false, sensitive = false, expires = 0 }) {
   return new Promise((res) => {
     // Resolve the previous modal rather than leaving its awaited action pending.
-    activeModal?.close(null);
+    reopenContextEpoch++;closeFind(false);activeModal?.close(null);
     const o = $('#overlay'), previous=document.activeElement; o.innerHTML = ''; o.classList.add('on');
     const bg = h('div', 'modal-bg'), m = h('div', 'modal');
     m.setAttribute('role','dialog');m.setAttribute('aria-modal','true');m.setAttribute('aria-labelledby','modal-title');
@@ -115,6 +143,7 @@ function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отме�
 
 function popupMenu(anchor, items) {
   if(activeModal)return;
+  reopenContextEpoch++;
   const o = $('#overlay'); o.innerHTML = ''; o.classList.add('on');
   const bg = h('div', 'modal-bg'); bg.style.background = 'transparent'; bg.style.alignItems = 'flex-start'; bg.style.justifyContent = 'flex-start';
   const m = h('div', 'menu'); const r = anchor.getBoundingClientRect();
@@ -149,6 +178,73 @@ function showBar(t, html, actions) {
 }
 function hideBar() { $('#infobar').hidden = true; S.barTab = null; }
 
+/* ============ поиск на текущей странице ============ */
+// Queries and results live only in this transient chrome state.
+const F={open:false,tab:null,previous:null,epoch:0,generation:0,requestId:null,pendingResult:null,timer:null,requesting:false,matches:0,query:''};
+function syncFindGuest(){
+  const t=cur(),id=t?.ready&&Number.isSafeInteger(t.wcId)?t.wcId:null;
+  return Promise.resolve(nova.activeGuest?.(id,!!id&&F.open&&F.tab===t,F.epoch)).catch(()=>false);
+}
+function findStatus(text='',busy=false,matches=0){
+  $('#find-count').textContent=text;$('#find-count').title=text;
+  $('#find-panel').setAttribute('aria-busy',String(busy));
+  $('#find-prev').disabled=$('#find-next').disabled=busy||!matches;
+}
+function closeFind(restore=true){
+  if(!F.open)return;
+  const previous=F.previous,id=F.tab?.wcId,epoch=F.epoch;
+  clearTimeout(F.timer);Object.assign(F,{open:false,tab:null,previous:null,epoch:F.epoch+1,generation:F.generation+1,requestId:null,pendingResult:null,timer:null,requesting:false,matches:0,query:''});
+  $('#find-input').value='';$('#find-panel').hidden=true;findStatus();
+  if(id)void Promise.resolve(nova.stopFind?.(id,epoch)).catch(()=>{});
+  void syncFindGuest();
+  if(restore&&!activeModal&&!$('#overlay').classList.contains('on')){
+    if(previous?.isConnected&&!previous.disabled&&!previous.closest?.('[hidden]'))previous.focus();
+    else try{cur()?.wv.focus();}catch{}
+  }
+}
+function openFind(){
+  if(activeModal||$('#overlay').classList.contains('on'))return;
+  const t=cur();if(!t?.ready||t.failed||t.mainPending||!Number.isSafeInteger(t.wcId))return;
+  if(F.open){$('#find-input').focus();$('#find-input').select();return;}
+  if(S.panel)closePanel();
+  F.open=true;F.epoch++;F.tab=t;F.previous=document.activeElement;
+  $('#find-panel').hidden=false;findStatus();$('#find-input').focus();void syncFindGuest();
+}
+function currentFind(tab,generation){return F.open&&F.tab===tab&&cur()===tab&&F.generation===generation;}
+function receiveFind(result){
+  if(!F.open||result?.wcId!==F.tab?.wcId||result.epoch!==F.epoch||result.generation!==F.generation||!Number.isSafeInteger(result.requestId)||result.requestId<=0)return;
+  if(F.requestId===null){F.pendingResult=result;return;}
+  if(result.requestId!==F.requestId||!Number.isSafeInteger(result.matches)||result.matches<0||!Number.isSafeInteger(result.index)||result.index<0||result.index>result.matches)return;
+  F.requesting=false;F.matches=result.matches;
+  findStatus(result.matches?result.index+' из '+result.matches:'Нет совпадений',false,F.matches);
+}
+async function issueFind(direction,generation,query){
+  const t=F.tab;if(!currentFind(t,generation)||!query)return;
+  F.timer=null;F.requesting=true;F.requestId=null;F.pendingResult=null;findStatus('Поиск…',true);
+  const ready=await syncFindGuest();if(!currentFind(t,generation))return;
+  const requestId=ready?await Promise.resolve(nova.findGuest?.(t.wcId,query,direction,generation,F.epoch)).catch(()=>null):null;
+  if(!currentFind(t,generation))return;
+  if(!Number.isSafeInteger(requestId)||requestId<=0){
+    F.requesting=false;F.matches=0;F.pendingResult=null;findStatus('Поиск недоступен');return;
+  }
+  F.requestId=requestId;if(F.pendingResult){const result=F.pendingResult;F.pendingResult=null;receiveFind(result);}
+}
+function scheduleFind(){
+  if(!F.open)return;
+  clearTimeout(F.timer);const generation=++F.generation;
+  F.query=$('#find-input').value.slice(0,256);F.requestId=null;F.pendingResult=null;F.requesting=false;F.matches=0;F.timer=null;
+  void Promise.resolve(nova.stopFind?.(F.tab.wcId,F.epoch)).catch(()=>{});
+  if(!F.query){findStatus();return;}
+  findStatus('Поиск…',true);
+  F.timer=setTimeout(()=>void issueFind('initial',generation,F.query),140);
+}
+function stepFind(direction){
+  if(!F.open||!F.query)return;
+  if(F.timer!==null){clearTimeout(F.timer);void issueFind('initial',F.generation,F.query);return;}
+  if(F.requesting||!F.matches)return;
+  void issueFind(direction,++F.generation,F.query);
+}
+
 /* ============ вкладки ============ */
 async function refreshEnvs() { S.envs = await nova.envs.list(); }
 
@@ -166,11 +262,13 @@ async function openTab(o = {}) {
   }
   S.pendingPartitions.set(partition,(S.pendingPartitions.get(partition)||0)+1);
   await nova.prepare(partition, mode);
+  if(o.beforeCreate&&!o.beforeCreate())return null;
   const wv = document.createElement('webview');
   wv.setAttribute('partition', partition);
   const initial = o.url ? safeWebUrl(o.url) : null;
   wv.setAttribute('src', initial || startUrl(mode));
   const t = { id: ++S.seq, mode, env, partition, wv, title: '', url: initial || '', committedUrl:'', failed:false, loading: false, ready: false, wcId: null, fav: null };
+  TimurNavigation.begin(t,initial||startUrl(mode),true);
   bindWebview(t);
   $('#views').appendChild(wv);
   const at = o.after ? S.tabs.indexOf(o.after) : -1;
@@ -188,34 +286,55 @@ async function openTab(o = {}) {
   }
 }
 
-function bindWebview(t) {
-  const wv = t.wv, on = (ev, fn) => wv.addEventListener(ev, fn);
-  on('dom-ready', () => { t.ready = true; try { t.wcId = wv.getWebContentsId(); } catch { /* ignore */ } if (t.id === S.active) updateNav(); });
-  on('did-start-loading', () => { t.loading = true; t.failed=false; renderTabs(); if (t.id === S.active) updateNav(); });
-  on('did-stop-loading', () => { t.loading = false; renderTabs(); if (t.id === S.active) updateNav(); });
-  on('page-title-updated', (e) => {
-    t.title = e.title; renderTabs();
-    if (t.mode === 'normal' && !isStart(t.url)) nova.history.add(t.url, t.title);
-  });
-  const nav = (e) => {
-    if (e.isMainFrame === false) return;
-    t.url = e.url;t.committedUrl=e.url;t.failed=false;
-    if (t.id === S.active) { setAddr(t); updateNav(); }
-    persist();
-    if (t.mode === 'normal' && !isStart(e.url)) nova.history.add(e.url, t.title || e.url);
-  };
-  on('did-navigate', nav); on('did-navigate-in-page', nav);
-  // Do not fetch a site's remote favicon from the privileged chrome session.
-  on('did-fail-load', (e) => { if(e.isMainFrame&&e.errorCode!==-3){t.failed=true;if(t.id===S.active){updateSiteState(t);toast('Не удалось загрузить страницу: '+e.errorDescription);}} });
+function nativeTarget(raw){return safeWebUrl(raw)||(raw&&isStart(raw)?raw:null);}
+function redrawNavigation(t){if(!S.tabs.includes(t))return;renderTabs();if(t.id===S.active){setAddr(t);updateNav();}}
+function recordNavigation(t,target,inPage=false,title=null){
+  if(!TimurNavigation.commit(t,target,inPage))return false;
+  if(F.tab===t)closeFind(false);
+  if(!inPage)t.title=typeof title==='string'?title:'';
+  redrawNavigation(t);persist();
+  if(t.mode==='normal'&&!isStart(t.committedUrl)&&safeWebUrl(t.committedUrl))nova.history.add(t.committedUrl,t.title||t.committedUrl);
+  return true;
+}
 
+function bindWebview(t) {
+  const wv=t.wv,on=(ev,fn)=>wv.addEventListener(ev,e=>{if(S.tabs.includes(t))fn(e);});
+  on('dom-ready',()=>{t.ready=true;try{t.wcId=wv.getWebContentsId();}catch{}if(t.id===S.active){updateNav();void syncFindGuest();}});
+  on('did-start-navigation',e=>{
+    if(e.isMainFrame!==true)return;
+    if(F.tab===t)closeFind(false);
+    if(TimurNavigation.started(t,nativeTarget(e.url)))redrawNavigation(t);
+  });
+  on('did-redirect-navigation',e=>{if(e.isMainFrame===true&&TimurNavigation.redirect(t,nativeTarget(e.url)))redrawNavigation(t);});
+  on('did-start-loading',()=>{if(!t.failed){t.loading=true;redrawNavigation(t);}});
+  on('did-stop-loading',()=>{t.loading=false;redrawNavigation(t);});
+  on('page-title-updated',e=>{
+    if(t.failed||t.mainPending)return;
+    t.title=typeof e.title==='string'?e.title:'';renderTabs();
+    if(t.mode==='normal'&&!isStart(t.committedUrl)&&safeWebUrl(t.committedUrl))nova.history.add(t.committedUrl,t.title);
+  });
+  const nav=(e,inPage=false)=>{
+    if(e.isMainFrame===false)return;
+    // Electron does not expose a unique navigation ID in these events.
+    // For explicit loadURL, wait for that call's generation-bound Promise,
+    // rather than accepting a late A→B→A event solely by matching its URL.
+    if(t.explicitLoadGeneration===t.navGeneration)return;
+    recordNavigation(t,nativeTarget(e.url),inPage);
+  };
+  on('did-navigate',e=>nav(e));on('did-navigate-in-page',e=>nav(e,true));
+  on('did-fail-load',e=>{
+    if(e.isMainFrame!==true||t.explicitLoadGeneration===t.navGeneration)return;
+    if(TimurNavigation.fail(t,nativeTarget(e.validatedURL),e.errorCode)){if(F.tab===t)closeFind(false);t.title='';redrawNavigation(t);}
+  });
 }
 
 function activate(id) {
+  if(S.active!==id){reopenContextEpoch++;closeFind(false);}
   S.active = id;
   for (const t of S.tabs) t.wv.classList.toggle('active', t.id === id);
   const t = cur();
   if (S.barTab !== id) hideBar();
-  setAddr(t); updateBadge(t); updateNav(); renderTabs(); persist();
+  setAddr(t); updateBadge(t); updateNav(); renderTabs(); persist();void syncFindGuest();
   if (t && isStart(t.url)) { try { t.wv.focus(); } catch { /* ignore */ } }
 }
 
@@ -230,7 +349,9 @@ async function closeTab(id) {
   const i = S.tabs.findIndex((t) => t.id === id);
   if (i < 0) return;
   const t = S.tabs[i];
-  S.tabs.splice(i, 1); t.wv.remove();
+  if(F.tab===t)closeFind(false);
+  if(S.active===id)reopenContextEpoch++;
+  t.wv.remove(); S.tabs.splice(i,1);rememberClosed(t);
   if(t.mode==='incognito')void retireIncognito(t.partition);
   if (!S.tabs.length) await openTab();
   else if (S.active === id) activate(S.tabs[Math.min(i, S.tabs.length - 1)].id);
@@ -259,11 +380,11 @@ function renderTabs() {
       };
       box.appendChild(e);
     }
-    const selected=t.id===S.active,title=t.title||(isStart(t.url)?'Новая вкладка':t.url||'Загрузка…');
+    const selected=t.id===S.active,title=t.failed?'Ошибка загрузки':t.title||(isStart(t.url)?'Новая вкладка':t.url||'Загрузка…');
     e.className='tab '+t.mode+(selected?' active':'');if(t.mode==='ultra'&&/^#[0-9a-f]{6}$/i.test(t.env?.color||''))e.style.setProperty('--tc',t.env.color);
     e.setAttribute('aria-selected',String(selected));e.tabIndex=selected?0:-1;
     e.title=(t.mode==='ultra'?'Ultra · '+t.env.name:t.mode==='incognito'?'Инкогнито':'')+' '+title;
-    const icon=t.loading?'<div class="spin"></div>':svg(t.mode==='normal'?'globe':t.mode==='ultra'?'bolt':'mask',16);
+    const icon=t.failed?svg('warning',16):t.loading?'<div class="spin"></div>':svg(t.mode==='normal'?'globe':t.mode==='ultra'?'bolt':'mask',16);
     if(e.firstChild.dataset.icon!==icon){e.firstChild.innerHTML=icon;e.firstChild.dataset.icon=icon;}
     e.children[1].textContent=title;e.lastChild.setAttribute('aria-label','Закрыть '+title);
     e.lastChild.tabIndex=selected?0:-1;
@@ -286,7 +407,7 @@ function updateSiteState(t){
   const b=$('#siteinfo'),label=$('#site-label'),u=t&&!isStart(t.committedUrl)?safeWebUrl(t.committedUrl):null;
   b.classList.remove('safe','insecure');label.textContent='';
   if(t?.failed){b.innerHTML=svg('warning',16);b.classList.add('insecure');b.title='Ошибка загрузки: соединение не подтверждено';}
-  else if(t?.loading){b.innerHTML=svg('globe',16);b.title='Загрузка: соединение ещё не подтверждено';}
+  else if(t?.loading||t?.mainPending){b.innerHTML=svg('globe',16);b.title='Загрузка: соединение ещё не подтверждено';}
   else if(!u){b.innerHTML=svg('globe',16);b.title='Локальная стартовая страница';}
   else {const https=new URL(u).protocol==='https:';b.innerHTML=svg(https?'lock':'warning',16);b.classList.add(https?'safe':'insecure');
     b.title=https?'HTTPS — зашифрованное соединение':'HTTP — соединение не зашифровано';if(!https)label.textContent='HTTP';}
@@ -309,16 +430,53 @@ function updateNav() {
   $('#back').disabled = !back; $('#fwd').disabled = !fwd;
   $('#reload').innerHTML = svg(loading ? 'close' : 'reload');
   $('#reload').title = loading ? 'Остановить' : 'Обновить (Ctrl+R)';
-  $('#reload').setAttribute('aria-label',$('#reload').title);updateSiteState(t);
+  $('#reload').setAttribute('aria-label',$('#reload').title);updateSiteState(t);updateLoadError(t,back);
 }
 
-function navigate(u, home = false) {
-  const t = cur(); if (!t) return;
-  u = home ? startUrl(t.mode) : safeWebUrl(u); if (!u) return;
-  try { t.wv.loadURL(u).catch(() => {}); } catch { t.wv.setAttribute('src', u); }
+function updateLoadError(t,back){
+  const show=!!t?.failed;$('#load-error').hidden=!show;$('#views').classList.toggle('load-failed',show);
+  $('#error-retry').disabled=!show||!safeWebUrl(t.failedUrl);$('#error-back').disabled=!show||!back;
 }
+function navigateTab(t,target){
+  if(!t||!S.tabs.includes(t)||!target)return;
+  if(F.tab===t)closeFind(false);
+  const generation=TimurNavigation.begin(t,target,true);t.explicitLoadGeneration=generation;redrawNavigation(t);
+  const current=()=>S.tabs.includes(t)&&t.navGeneration===generation&&t.mainPending;
+  const fail=error=>{
+    if(!current())return;
+    t.explicitLoadGeneration=null;
+    if(error?.code==='ERR_ABORTED'||error?.errno===-3){TimurNavigation.cancel(t);redrawNavigation(t);return;}
+    if(TimurNavigation.fail(t,t.attemptedUrl,Number.isInteger(error?.errno)&&error.errno<0?error.errno:-1))redrawNavigation(t);
+  };
+  const success=()=>{
+    if(!current())return;
+    t.explicitLoadGeneration=null;
+    // Confirm the live native guest URL, not a stale event payload or a
+    // renderer-supplied error description. Unknown/mismatched URL is not safe.
+    let actual=null,title=null;
+    try{actual=nativeTarget(t.wv.getURL());title=t.wv.getTitle();}catch{}
+    if(!recordNavigation(t,actual,false,title)){
+      if(TimurNavigation.fail(t,t.attemptedUrl,-1))redrawNavigation(t);
+    }
+  };
+  try{Promise.resolve(t.wv.loadURL(target)).then(success,fail);}
+  catch{t.explicitLoadGeneration=null;try{t.wv.setAttribute('src',target);}catch{fail(null);}}
+}
+function navigate(u,home=false){const t=cur();if(!t)return;navigateTab(t,home?startUrl(t.mode):safeWebUrl(u));}
+function retryFailed(){const t=cur(),u=t?.failed?safeWebUrl(t.failedUrl):null;if(u){navigateTab(t,u);try{t.wv.focus();}catch{}}}
+function nativeHistory(t,kind){
+  if(!t?.ready)return;
+  try{
+    if(kind==='back'&&!t.wv.canGoBack()||kind==='forward'&&!t.wv.canGoForward())return;
+    if(F.tab===t)closeFind(false);
+    const fromError=t.failed;TimurNavigation.begin(t,null,false,true);redrawNavigation(t);
+    if(kind==='back')t.wv.goBack();else t.wv.goForward();
+    if(fromError)try{t.wv.focus();}catch{}
+  }catch{TimurNavigation.cancel(t);redrawNavigation(t);}
+}
+function reloadCurrent(){const t=cur();if(t?.failed){retryFailed();return;}if(!t?.ready)return;const u=nativeTarget(t.committedUrl);if(!u)return;if(F.tab===t)closeFind(false);TimurNavigation.begin(t,u,true);redrawNavigation(t);try{t.wv.reload();}catch{TimurNavigation.cancel(t);redrawNavigation(t);}}
 function refreshLocalStarts(){
-  for(const t of S.tabs)if(t.ready&&!t.loading&&isStart(t.url)&&isStart(t.committedUrl))t.wv.loadURL(startUrl(t.mode)).catch(()=>{});
+  for(const t of S.tabs)if(t.ready&&!t.loading&&!t.failed&&isStart(t.url)&&isStart(t.committedUrl))navigateTab(t,startUrl(t.mode));
 }
 function navigateOrNew(u) {
   const t = cur();
@@ -368,6 +526,7 @@ function panelHeader(title){return '<div class="panel-head"><h2>'+esc(title)+'</
 function showPanel(name) {
   const p = $('#panel');if(!panels[name])return;
   if (S.panel === name) { closePanel();return; }
+  closeFind(false);
   if(S.panel==='vault')closePanel();
   S.panel = name; p.hidden = false; markSide(); panels[name](p);
 }
@@ -389,7 +548,7 @@ panels.history = async (p) => {
     }
   };
   $('#hq', p).oninput = load;
-  $('#hclr', p).onclick = async () => { if (await modal({ title: 'Очистить историю?', ok: 'Очистить', danger: true })) { if(await nova.history.clear())load();else toast('Не удалось сохранить изменение истории'); } };
+  $('#hclr', p).onclick = async () => { if (await modal({ title: 'Очистить историю?', text:'Также очистится временный список закрытых вкладок.', ok: 'Очистить', danger: true })) { closedOrdinary.length=0;if(await nova.history.clear())load();else toast('Не удалось сохранить изменение истории'); } };
   load();
 };
 
@@ -471,7 +630,7 @@ panels.settings = (p) => {
     <label for="se">Поисковая система</label>
     <select class="field" id="se" style="margin-top:6px">${Object.entries(ENG).map(([k, v]) => `<option value="${k}"${k === cfg.engine ? ' selected' : ''}>${v[0]}</option>`).join('')}</select>
     <label class="chk"><input type="checkbox" id="une"${cfg.ultraNewEnv ? ' checked' : ''}><span>Ссылки из вкладки Ultra открывать в новой изолированной среде. Касается явно выбранных ссылок. Сайтовые всплывающие окна временно заблокированы; вход через них может не работать.</span></label>
-    <p class="sub">Горячие клавиши: Ctrl+T новая вкладка, Ctrl+Shift+N инкогнито, Ctrl+Shift+U Ultra, Ctrl+W закрыть, Ctrl+L адрес, F12 инструменты.</p>`;
+    <p class="sub">Горячие клавиши: Ctrl+T новая вкладка, Ctrl+Shift+N инкогнито, Ctrl+Shift+U Ultra, Ctrl+W закрыть, Ctrl+Shift+T вернуть закрытую обычную вкладку, Ctrl+L адрес, Ctrl+F поиск на странице, F12 инструменты.</p>`;
   const recovery=$('#session-replace',p);if(recovery)recovery.onclick=async()=>{if(!await modal({title:'Заменить старую сессию?',text:'Список старых вкладок будет заменён текущими. Данные сайтов, история и пароли не очищаются.',ok:'Заменить',danger:true}))return;S.sessionReadOnly=false;if(persist())toast('Текущая сессия сохранена');rerender();};
   $('#theme',p).onchange=e=>{cfg.theme=e.target.value;applyTheme();saveCfg();refreshLocalStarts();};
   $('#se', p).onchange = (e) => { cfg.engine = e.target.value; saveCfg();refreshLocalStarts(); };
@@ -489,6 +648,11 @@ function cmd(c) {
   if(activeModal)return;
   const t = cur(), i = S.tabs.indexOf(t);
   switch (c) {
+    case 'reopen': void reopenClosed();break;
+    case 'find': openFind();break;
+    case 'findclose': closeFind();break;
+    case 'findnext': stepFind('next');break;
+    case 'findprev': stepFind('prev');break;
     case 'newtab': openTab(); break;
     case 'newincog': openTab({ mode: 'incognito' }); break;
     case 'newultra': openTab({ mode: 'ultra' }); break;
@@ -496,9 +660,9 @@ function cmd(c) {
     case 'next': if (S.tabs.length) activate(S.tabs[(i + 1) % S.tabs.length].id); break;
     case 'prev': if (S.tabs.length) activate(S.tabs[(i - 1 + S.tabs.length) % S.tabs.length].id); break;
     case 'addr': $('#addr').focus(); break;
-    case 'reload': if (t && t.ready) t.wv.reload(); break;
-    case 'back': if (t && t.ready && t.wv.canGoBack()) t.wv.goBack(); break;
-    case 'forward': if (t && t.ready && t.wv.canGoForward()) t.wv.goForward(); break;
+    case 'reload': reloadCurrent();break;
+    case 'back': nativeHistory(t,'back');break;
+    case 'forward': nativeHistory(t,'forward');break;
     case 'devtools': if (t && t.ready) t.wv.openDevTools(); break;
   }
 }
@@ -512,14 +676,22 @@ async function init() {
   $('#back').innerHTML = svg('back'); $('#fwd').innerHTML = svg('fwd'); $('#reload').innerHTML = svg('reload'); $('#keybtn').innerHTML = svg('lock');
 
   $('#homebtn').innerHTML=svg('home');$('#downloadbtn').innerHTML=svg('download');$('#mainmenu').innerHTML=svg('menu');
-  $('#siteinfo').innerHTML=svg('globe');
+  $('#siteinfo').innerHTML=svg('globe');$('.load-error-icon').innerHTML=svg('warning',26);
+  $('#find-prev').innerHTML=svg('chev');$('#find-prev').style.transform='rotate(180deg)';
+  $('#find-next').innerHTML=svg('chev');$('#find-close').innerHTML=svg('close');
+  $('#find-prev').onclick=()=>stepFind('prev');$('#find-next').onclick=()=>stepFind('next');$('#find-close').onclick=()=>closeFind();
+  $('#find-input').oninput=scheduleFind;
+  $('#find-input').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();stepFind(e.shiftKey?'prev':'next');}};
+  $('#error-retry').onclick=retryFailed;$('#error-back').onclick=()=>cmd('back');
   $('#homebtn').onclick=()=>{const t=cur();if(t)navigate(startUrl(t.mode),true);};
   $('#downloadbtn').onclick=()=>showPanel('downloads');
   $('#mainmenu').onclick=()=>popupMenu($('#mainmenu'),[
     {icon:'plus',label:'Новая вкладка',fn:()=>openTab()},
+    {icon:'reopen',label:'Вернуть закрытую вкладку',fn:()=>void reopenClosed()},
     {icon:'mask',label:'Инкогнито',fn:()=>openTab({mode:'incognito'})},
     {icon:'bolt',label:'Новый профиль Ultra',fn:()=>openTab({mode:'ultra'})},null,
     {icon:'home',label:'Домашняя страница',fn:()=>{const t=cur();if(t){closePanel();navigate(startUrl(t.mode),true);}}},
+    {icon:'search',label:'Найти на странице',fn:openFind},
     {icon:'clock',label:'История',fn:()=>showPanel('history')},
     {icon:'download',label:'Загрузки',fn:()=>showPanel('downloads')},
     {icon:'layers',label:'Профили Ultra',fn:()=>showPanel('envs')},
@@ -527,19 +699,26 @@ async function init() {
     {icon:'gear',label:'Настройки',fn:()=>showPanel('settings')}
   ]);
   $('#siteinfo').onclick=()=>{
-    const t=cur(),u=t&&!t.loading&&!t.failed&&!isStart(t.committedUrl)?safeWebUrl(t.committedUrl):null;
-    const text=t?.failed||t?.loading?'Соединение с сайтом ещё не подтверждено.':u?(new URL(u).protocol==='https:'?'HTTPS шифрует соединение, но не гарантирует, что сайт безопасен.':'HTTP не шифрует данные. Не вводите пароли или платёжные данные.')+'\n'+new URL(u).origin:'Стартовая страница хранится локально. Запрос отправляется выбранной поисковой системе только после ввода.';
+    const t=cur(),u=t&&!t.loading&&!t.mainPending&&!t.failed&&!isStart(t.committedUrl)?safeWebUrl(t.committedUrl):null;
+    const text=t?.failed||t?.loading||t?.mainPending?'Соединение с сайтом ещё не подтверждено.':u?(new URL(u).protocol==='https:'?'HTTPS шифрует соединение, но не гарантирует, что сайт безопасен.':'HTTP не шифрует данные. Не вводите пароли или платёжные данные.')+'\n'+new URL(u).origin:'Стартовая страница хранится локально. Запрос отправляется выбранной поисковой системе только после ввода.';
     modal({title:'Сведения о странице',text,ok:'Закрыть',cancel:''});
   };
   const hideSensitive=()=>{vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);if(S.panel==='vault')closePanel();else void nova.vault.lock().catch(()=>{});};
-  window.addEventListener('blur',hideSensitive);document.addEventListener('visibilitychange',()=>{if(document.hidden)hideSensitive();});
-  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&S.panel&&!$('#overlay').classList.contains('on'))closePanel();});
+  window.addEventListener('blur',hideSensitive);document.addEventListener('visibilitychange',()=>{if(document.hidden){hideSensitive();closeFind(false);}});
+  document.addEventListener('keydown',e=>{
+    if(activeModal||$('#overlay').classList.contains('on'))return;
+    if(e.key.toLowerCase()==='t'&&(e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey){e.preventDefault();if(!e.repeat)void reopenClosed();}
+    else if(e.key.toLowerCase()==='f'&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey){e.preventDefault();openFind();}
+    else if(F.open&&e.key==='Escape'){e.preventDefault();closeFind();}
+    else if(F.open&&e.key==='F3'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();stepFind(e.shiftKey?'prev':'next');}
+    else if(e.key==='Escape'&&S.panel)closePanel();
+  });
 
   $('#newtab').onclick = () => openTab();
   $('#newtab').oncontextmenu = (e) => { e.preventDefault(); newMenu($('#newtab')); };
   $('#newmenu').onclick = () => newMenu($('#newtab'));
   $('#back').onclick = () => cmd('back'); $('#fwd').onclick = () => cmd('forward');
-  $('#reload').onclick = () => { const t = cur(); if (!t) return; if (t.loading) t.wv.stop(); else cmd('reload'); };
+  $('#reload').onclick = () => { const t = cur(); if (!t) return; if(t.loading){if(F.tab===t)closeFind(false);TimurNavigation.cancel(t);t.wv.stop();redrawNavigation(t);}else cmd('reload'); };
   $('#keybtn').onclick = () => showPanel('vault');
   $('#badge').onclick = () => { const t = cur(); if (t && t.mode === 'ultra') showPanel('envs'); };
   const addr = $('#addr');
@@ -551,6 +730,8 @@ async function init() {
   addr.onblur = () => setAddr(cur());
 
   nova.on('cmd', cmd);
+  nova.on('find:result',receiveFind);
+  nova.on('find:closed',result=>{if(F.open&&result?.wcId===F.tab?.wcId&&result.epoch===F.epoch)closeFind(result.restore===true);});
   nova.on('storage:error',()=>{S.info.storageReadOnly=true;toast('Не удалось подтвердить сохранение локальных данных. Запись отключена.');});
   nova.on('open-tab', ({ wcId, url }) => {
     if(activeModal)return;

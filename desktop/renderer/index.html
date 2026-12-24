@@ -35,6 +35,20 @@
     <div id="infobar" hidden role="status"></div>
     <div id="content">
       <div id="views"></div>
+      <section id="load-error" hidden aria-label="Ошибка загрузки">
+        <div class="load-error-card">
+          <div class="load-error-icon" aria-hidden="true"></div>
+          <div role="status" aria-live="polite"><h2>Страница не загрузилась</h2><p>Проверьте подключение к интернету или адрес. Вы можете повторить попытку или вернуться назад.</p><p class="load-error-note">Браузер не отключает проверку безопасности соединения.</p></div>
+          <div class="load-error-actions"><button class="btn primary" id="error-retry">Повторить</button><button class="btn" id="error-back">Назад</button></div>
+        </div>
+      </section>
+      <section id="find-panel" hidden aria-label="Найти на странице">
+        <input id="find-input" type="search" maxlength="256" spellcheck="false" autocomplete="off" placeholder="Найти на странице" aria-label="Найти на странице">
+        <span id="find-count" role="status" aria-live="polite" aria-atomic="true"></span>
+        <button id="find-prev" class="icon-btn" disabled title="Предыдущее совпадение (Shift+Enter)" aria-label="Предыдущее совпадение"></button>
+        <button id="find-next" class="icon-btn" disabled title="Следующее совпадение (Enter)" aria-label="Следующее совпадение"></button>
+        <button id="find-close" class="icon-btn" title="Закрыть поиск (Esc)" aria-label="Закрыть поиск"></button>
+      </section>
       <section id="panel" hidden aria-label="Панель браузера"></section>
     </div>
   </main>
@@ -43,6 +57,7 @@
 <div id="overlay"></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="checkpoint.js"></script>
+<script src="navigation-state.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
