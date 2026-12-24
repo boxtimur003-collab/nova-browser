@@ -1,0 +1,66 @@
+# QA fixture only. Do not push until independent review + explicit approval.
+name: TimurBrowser isolated zoom capability
+on:
+  push:
+    branches: ['qa/timurbrowser-zoom-isolation-dec24']
+permissions:
+  contents: read
+jobs:
+  zoom-isolation:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-zoom-isolation-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 14
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact hosted source, product parent and fixture identity
+        run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REPOSITORY -ne 'boxtimur003-collab/nova-browser' -or $env:GITHUB_REF -ne 'refs/heads/qa/timurbrowser-zoom-isolation-dec24' -or $env:GITHUB_ACTIONS -ne 'true'){throw 'Exact hosted Windows push, first attempt only'}
+          if($env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or (git rev-parse HEAD) -ne $env:GITHUB_SHA -or $env:GITHUB_WORKFLOW_SHA -ne $env:GITHUB_SHA){throw 'Source/workflow SHA mismatch'}
+          if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2 -or (git rev-parse 'HEAD^1') -ne 'f0c9466ecee68dc368162b72366679f998a35902' -or (git rev-parse 'HEAD^1^{tree}') -ne 'f172c2de462f9058a4b60c8d89ca27732fd62ec1'){throw 'Exact Phase A product parent mismatch'}
+          $actual=@(git diff --name-status 'HEAD^1' HEAD | Sort-Object)
+          $allowed=@(@("A`t.github/workflows/timurbrowser-zoom-isolation.yml","A`tdesktop/tests/electron-zoom-isolation-gate.js","A`tdesktop/tests/electron-zoom-isolation-runner.js") | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Only three reviewed fixture additions allowed'}
+          if(git status --porcelain --untracked-files=no){throw 'Dirty source checkout'}
+          # Hash normalized UTF-8 text because Windows may check out CRLF.
+          $files=@{
+            'package.json'='25336cce5dd275953e84ed39b81fd47828bb33710c11e1cc2c52ed319a60d590'
+            'package-lock.json'='71834d14055b50107ed27cda4dc89daac153a0ccc0b36ec6b5c4682920c816af'
+            'tests/electron-zoom-isolation-gate.js'='ae5258a1d8742f1dccbae34c61644c0fce87d37f647d97b99d429d1232a81aa0'
+            'tests/electron-zoom-isolation-runner.js'='17523c7dbd9a4ddc5726bcade49da7f42ddbda79d6fd493a66847c1f703048bf'
+          }
+          foreach($file in $files.Keys){
+            $raw=Get-Content -LiteralPath $file -Raw -Encoding utf8
+            $bytes=[System.Text.Encoding]::UTF8.GetBytes($raw.Replace("`r`n","`n"))
+            $digest=[Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+            if($digest -ne $files[$file]){throw "Fixture hash mismatch: $file"}
+          }
+          Write-Output 'ZOOM_SOURCE_GUARD_PASS'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.24.0'
+      - name: Install exact local test runtime (no release, no signing)
+        timeout-minutes: 6
+        run: |
+          npm ci --no-audit --no-fund
+          if($LASTEXITCODE -ne 0){throw 'Pinned npm runtime install failed'}
+          if(git status --porcelain --untracked-files=no){throw 'Tracked sources changed after install'}
+          node --check tests/electron-zoom-isolation-gate.js
+          if($LASTEXITCODE -ne 0){throw 'Gate syntax failed'}
+          node --check tests/electron-zoom-isolation-runner.js
+          if($LASTEXITCODE -ne 0){throw 'Wrapper syntax failed'}
+      - name: Actual disposable Windows isolated zoom capability (two processes)
+        timeout-minutes: 6
+        run: |
+          if((git rev-parse HEAD) -ne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=no)){throw 'Checkout changed'}
+          $env:TIMUR_ZOOM_SOURCE_SHA=$env:GITHUB_SHA
+          $env:TIMUR_ZOOM_GUARD='verified-hosted-zoom-v1'
+          node tests/electron-zoom-isolation-runner.js
+          if($LASTEXITCODE -ne 0){throw 'Zoom gate failed; discard hosted runner without retry, no cleanup proof claimed'}
+          Write-Output 'ZOOM_NATIVE_CAPABILITY_PASS'
