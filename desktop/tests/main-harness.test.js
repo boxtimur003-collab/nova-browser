@@ -365,3 +365,22 @@ test('malformed legacy site with embedded credentials is preserved but never exp
  assert.equal(h.call('vault:reveal','bad',0),null);assert.equal(h.call('vault:remove','bad',0,true),false);
  assert.deepEqual(JSON.parse(h.writes.at(-1)).vault.items,[bad]);
 });
+
+test('guest address and tab accelerators route only actual focused active owned input',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');
+ const a=h.attach('persist:nova-main').wc,b=h.attach('persist:nova-main').wc;
+ assert.equal(h.call('guest:active',a.id,false,1),true);
+ const key={type:'keyDown',key:'L',control:true};
+ const emit=(wc,input)=>{const ev=denyEvent();wc.emit('before-input-event',ev,input);return ev.blocked;};
+ assert.equal(emit(b,key),false);
+ a.focus=false;assert.equal(emit(a,key),false);a.focus=true;
+ h.win.visible=false;assert.equal(emit(a,key),false);h.win.visible=true;
+ h.win.focus=false;assert.equal(emit(a,key),false);h.win.focus=true;
+ for(const input of [{...key,isAutoRepeat:true},{...key,alt:true},{...key,shift:true},{type:'keyDown',key:'Tab'},{type:'keyDown',key:'Escape'},{type:'keyDown',key:'Tab',shift:true},{type:'keyDown',key:'Tab',control:true,meta:true}])assert.equal(emit(a,input),false);
+ assert.equal(h.chrome.sent.length,0);
+ assert.equal(emit(a,key),true);assert.deepEqual(h.chrome.sent.at(-1),['cmd','addr']);
+ assert.equal(emit(a,{type:'keyDown',key:'Tab',control:true}),true);assert.deepEqual(h.chrome.sent.at(-1),['cmd','next']);
+ assert.equal(emit(a,{type:'keyDown',key:'Tab',control:true,shift:true}),true);assert.deepEqual(h.chrome.sent.at(-1),['cmd','prev']);
+ assert.equal(h.call('guest:active',b.id,false,2),true);assert.equal(emit(a,key),false);
+ assert.equal(h.writes.length,0); // only routes chrome command; no guest/network/persist operation.
+});

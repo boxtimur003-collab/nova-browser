@@ -161,3 +161,15 @@ label.chk{display:flex;gap:10px;align-items:flex-start;margin:14px 0;color:var(-
 .vault-toolbar{margin:0 0 12px;align-items:center}
 .modal-field-label{display:block;color:var(--txt);font-size:13px;font-weight:500;line-height:1.4}
 .modal-field-label .field{display:block;margin-top:5px;font-weight:400}
+
+/* Keyboard-only guide and panel controls; no additional toolbar buttons. */
+.row.link{width:100%;text-align:left;color:var(--txt);font:inherit}
+.row.link .t1,.row.link .t2{display:block}
+.field:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.shortcut-list{margin:0 0 16px;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--surf)}
+.shortcut-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,auto);align-items:center;gap:7px;padding:9px 10px;font-size:13px;line-height:1.35}
+.shortcut-row + .shortcut-row{border-top:1px solid var(--line)}
+.shortcut-row dt{min-width:0;overflow-wrap:anywhere}
+.shortcut-row dd{margin:0;min-width:0;text-align:right}
+.shortcut-row kbd{font:inherit;font-weight:600;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:5px;padding:3px 5px;display:inline-block;max-width:100%;overflow-wrap:anywhere}
+@media(max-width:385px){.shortcut-row{grid-template-columns:minmax(0,1fr);gap:5px}.shortcut-row dd{text-align:left}}

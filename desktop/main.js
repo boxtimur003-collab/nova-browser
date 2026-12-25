@@ -302,7 +302,12 @@ app.on('web-contents-created', (_e, wc) => {
   wc.on('before-input-event',(event,input)=>{
     if(wc!==activeFindGuest||!win?.isFocused()||!win.isVisible()||input.type!=='keyDown'||input.isAutoRepeat)return;
     const key=String(input.key||'').toLowerCase();let command=null;
-    if(key==='t'&&(input.control||input.meta)&&input.shift&&!input.alt)command='reopen';
+    // Route the common keyboard-only recovery actions from the exact focused
+    // guest to trusted browser chrome. Plain Tab and unrelated Escape remain
+    // web page inputs, and the renderer retains its modal guard.
+    if(wc.isFocused()&&key==='l'&&(input.control||input.meta)&&!input.shift&&!input.alt)command='addr';
+    else if(wc.isFocused()&&key==='tab'&&input.control&&!input.meta&&!input.alt)command=input.shift?'prev':'next';
+    else if(key==='t'&&(input.control||input.meta)&&input.shift&&!input.alt)command='reopen';
     else if((input.control||input.meta)&&!input.alt&&['+','='].includes(key))command='zoomin';
     else if((input.control||input.meta)&&!input.alt&&!input.shift&&key==='-')command='zoomout';
     else if((input.control||input.meta)&&!input.alt&&!input.shift&&key==='0')command='zoomreset';

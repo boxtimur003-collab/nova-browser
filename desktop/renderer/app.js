@@ -101,11 +101,16 @@ function toast(msg) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 2600);
 }
 
-let activeModal=null,vaultEpoch=0,vaultExpiryTimer=null;
+let activeModal=null,activeMenu=null,vaultEpoch=0,vaultExpiryTimer=null;
+function usableFocus(el){return !!el&&el!==document.body&&el!==document.documentElement&&el.isConnected&&!el.disabled&&!el.closest?.('[hidden],[inert]')&&el.getClientRects().length>0;}
+function onScreenGuest(t=cur()){return !!t?.ready&&!t.failed&&!t.mainPending&&t.wv?.classList.contains('active');}
+function focusActiveSurface(){const t=cur();if(onScreenGuest(t)){try{t.wv.focus();return;}catch{}}
+  const tab=$('#tabs .active');if(usableFocus(tab))tab.focus();else $('#mainmenu').focus();}
+function restoreChromeFocus(el){if(usableFocus(el)&&(!el.closest?.('webview')||el===cur()?.wv)){el.focus();return;}focusActiveSurface();}
 function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отмена', danger = false, safeDefault=false, sensitive = false, expires = 0 }) {
   return new Promise((res) => {
     // Resolve the previous modal rather than leaving its awaited action pending.
-    reopenContextEpoch++;closeFind(false);activeModal?.close(null);
+    reopenContextEpoch++;closeFind(false);activeMenu?.close(false);activeModal?.close(null);
     const o = $('#overlay'), previous=document.activeElement; o.innerHTML = ''; o.classList.add('on');
     const bg = h('div', 'modal-bg'), m = h('div', 'modal');
     m.setAttribute('role','dialog');m.setAttribute('aria-modal','true');m.setAttribute('aria-labelledby','modal-title');
@@ -126,7 +131,7 @@ function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отме�
     const close = (v) => {
       if(closed)return;closed=true;clearTimeout(timer);if(activeModal?.close===close)activeModal=null;
       inputs.forEach(i=>i.value='');m.textContent='';o.classList.remove('on');o.innerHTML='';app.inert=false;
-      if(previous?.isConnected&&!previous.disabled)previous.focus();res(v);
+      restoreChromeFocus(previous);res(v);
     };
     activeModal={close,sensitive};
     if(expires>0)timer=setTimeout(()=>close(null),expires);
@@ -149,13 +154,14 @@ function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отме�
 
 function popupMenu(anchor, items) {
   if(activeModal)return;
-  reopenContextEpoch++;
+  reopenContextEpoch++;activeMenu?.close(false);
   const o = $('#overlay'); o.innerHTML = ''; o.classList.add('on');
   const bg = h('div', 'modal-bg'); bg.style.background = 'transparent'; bg.style.alignItems = 'flex-start'; bg.style.justifyContent = 'flex-start';
   const m = h('div', 'menu'); const r = anchor.getBoundingClientRect();
   m.setAttribute('role','menu');anchor.setAttribute('aria-expanded','true');
-  m.style.top = r.bottom + 6 + 'px'; m.style.left = Math.max(8, Math.min(r.left, innerWidth - 272)) + 'px';
-  const close = () => { o.classList.remove('on'); o.innerHTML = '';anchor.setAttribute('aria-expanded','false');anchor.focus(); };
+  m.style.top=r.bottom+6+'px';m.style.maxHeight=Math.max(80,innerHeight-r.bottom-14)+'px';m.style.left=Math.max(8,Math.min(r.left,innerWidth-272))+'px';
+  const close = (restore=true) => {if(activeMenu?.close!==close)return;activeMenu=null;o.classList.remove('on');o.innerHTML='';anchor.setAttribute('aria-expanded','false');if(restore)restoreChromeFocus(anchor);};
+  activeMenu={close,anchor};
   for (const it of items) {
     if(!it){m.appendChild(h('hr'));continue;}
     if(it.zoom){m.appendChild(makeZoomRow());continue;}
@@ -261,15 +267,14 @@ function closeFind(restore=true){
   if(id)void Promise.resolve(nova.stopFind?.(id,epoch)).catch(()=>{});
   void syncFindGuest();
   if(restore&&!activeModal&&!$('#overlay').classList.contains('on')){
-    if(previous?.isConnected&&!previous.disabled&&!previous.closest?.('[hidden]'))previous.focus();
-    else try{cur()?.wv.focus();}catch{}
+    restoreChromeFocus(previous);
   }
 }
 function openFind(){
   if(activeModal||$('#overlay').classList.contains('on'))return;
   const t=cur();if(!t?.ready||t.failed||t.mainPending||!Number.isSafeInteger(t.wcId))return;
   if(F.open){$('#find-input').focus();$('#find-input').select();return;}
-  if(S.panel)closePanel();
+  if(S.panel)closePanel(false);
   F.open=true;F.epoch++;F.tab=t;F.previous=document.activeElement;
   $('#find-panel').hidden=false;findStatus();$('#find-input').focus();void syncFindGuest();
 }
@@ -392,7 +397,7 @@ function bindWebview(t) {
 }
 
 function activate(id) {
-  if(S.active!==id){reopenContextEpoch++;closeFind(false);}
+  if(S.active!==id){reopenContextEpoch++;closeFind(false);if(S.panel==='vault')closePanel(false);}
   S.active = id;
   for (const t of S.tabs) t.wv.classList.toggle('active', t.id === id);
   const t = cur();
@@ -653,17 +658,42 @@ async function manualPassword(box,item=null){
 
 /* ============ панели ============ */
 const panels = {};
-function closePanel(){if(S.panel==='vault'){vaultEpoch++;clearVaultExpiry();if(activeModal?.sensitive)activeModal.close(null);$('#panel').replaceChildren();void Promise.resolve(nova.vault.lock()).catch(()=>{});}S.panel=null;$('#panel').hidden=true;markSide();}
-function panelHeader(title){return '<div class="panel-head"><h2>'+esc(title)+'</h2><button class="icon-btn panel-close" aria-label="Закрыть панель" title="Закрыть">'+svg('close',18)+'</button></div>';}
+let panelEpoch=0,panelReturn=null;
+function closePanel(restore=true){
+  if(!S.panel)return;
+  const opener=panelReturn,p=$('#panel');
+  if(S.panel==='vault'){vaultEpoch++;clearVaultExpiry();if(activeModal?.sensitive)activeModal.close(null);p.replaceChildren();void Promise.resolve(nova.vault.lock()).catch(()=>{});}
+  panelEpoch++;S.panel=null;panelReturn=null;p.hidden=true;p.textContent='';p.removeAttribute('aria-labelledby');p.removeAttribute('aria-busy');markSide();
+  if(restore)restoreChromeFocus(opener);
+}
+function panelHeader(title){return '<div class="panel-head"><h2 id="panel-heading">'+esc(title)+'</h2><button class="icon-btn panel-close" aria-label="Закрыть панель" title="Закрыть">'+svg('close',18)+'</button></div>';}
+function focusPanel(p,name){const target=name==='history'?$('#hq',p)||$('.panel-close',p):$('.panel-close',p);if(usableFocus(target))target.focus();}
+function renderPanel(name,focus=false,loading=false){
+  const p=$('#panel'),epoch=++panelEpoch,previous=document.activeElement,wasInPanel=p.contains(previous);
+  if(loading){p.innerHTML='<div class="empty-state" role="status">Загрузка…</div>';p.removeAttribute('aria-labelledby');}
+  p.setAttribute('aria-busy','true');
+  Promise.resolve().then(()=>{if(epoch===panelEpoch&&S.panel===name)return panels[name](p,epoch);}).then(()=>{
+    if(epoch!==panelEpoch||S.panel!==name)return;
+    p.removeAttribute('aria-busy');if($('#panel-heading',p))p.setAttribute('aria-labelledby','panel-heading');
+    const active=document.activeElement;
+    // Do not steal focus if the user moved elsewhere while async metadata loaded.
+    if(focus&&(active===previous||active===document.body||!usableFocus(active)))focusPanel(p,name);
+    else if(!focus&&wasInPanel&&!previous.isConnected)focusPanel(p,name);
+  }).catch(()=>{
+    if(epoch!==panelEpoch||S.panel!==name)return;
+    p.innerHTML=panelHeader('Панель браузера')+'<p class="empty-state" role="status">Не удалось открыть панель. Повторите попытку.</p>';
+    p.removeAttribute('aria-busy');p.setAttribute('aria-labelledby','panel-heading');if(document.activeElement===previous||document.activeElement===document.body)focusPanel(p,name);
+  });
+}
 function showPanel(name) {
-  const p = $('#panel');if(!panels[name])return;
-  if (S.panel === name) { closePanel();return; }
-  closeFind(false);
-  if(S.panel==='vault')closePanel();
-  S.panel = name; p.hidden = false; markSide(); panels[name](p);
+  const p=$('#panel');if(!panels[name])return;
+  if(S.panel===name){closePanel();return;}
+  const opener=S.panel?panelReturn:F.open?F.previous:document.activeElement;
+  closeFind(false);if(S.panel)closePanel(false);
+  panelReturn=usableFocus(opener)?opener:$('#mainmenu');S.panel=name;p.hidden=false;markSide();renderPanel(name,true,true);
 }
 function markSide() { document.querySelectorAll('#side [data-p]').forEach((b) => b.classList.toggle('on', b.dataset.p === S.panel)); }
-const rerender = () => { if (S.panel) panels[S.panel]($('#panel')); };
+const rerender=()=>{if(S.panel)renderPanel(S.panel);};
 $('#panel').addEventListener('click',e=>{if(e.target.closest('.panel-close'))closePanel();});
 
 panels.history = async (p) => {
@@ -675,8 +705,8 @@ panels.history = async (p) => {
     const input=$('#hq',p),l=$('#hl',p),seq=++request;if(!input||!l)return;const items=await nova.history.list(input.value);if(seq!==request||S.panel!=='history'||!input.isConnected||!l.isConnected)return;l.textContent='';
     if (!items.length) l.innerHTML = '<div class="empty-state">История пока пуста</div>';
     for (const it of items) {
-      const r = h('div', 'row link', `<div class="grow"><div class="t1">${esc(it.title)}</div><div class="t2">${esc(it.url)}</div></div>`);
-      r.tabIndex=0;r.setAttribute('role','button');r.onclick=()=>{closePanel();navigateOrNew(it.url);};r.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();r.click();}};l.appendChild(r);
+      const r = h('button', 'row link', `<span class="grow"><span class="t1">${esc(it.title)}</span><span class="t2">${esc(it.url)}</span></span>`);
+      r.type='button';r.onclick=()=>{closePanel(false);navigateOrNew(it.url);};l.appendChild(r);
     }
   };
   $('#hq', p).oninput = load;
@@ -695,8 +725,8 @@ panels.downloads = (p) => {
   }
 };
 
-panels.envs = async (p) => {
-  await refreshEnvs();if(S.panel!=='envs')return;
+panels.envs = async (p,epoch=panelEpoch) => {
+  await refreshEnvs();if(epoch!==panelEpoch||S.panel!=='envs')return;
   p.innerHTML = `${panelHeader('Профили Ultra')}<p class="sub">Каждая среда хранит свои cookie, входы и данные сайтов отдельно. Закрытие вкладки не удаляет среду; входы зависят от сроков cookie сайта. Удалить среду полностью можно здесь.</p>
     <button class="btn primary" id="envnew" style="margin-bottom:12px">Новая среда</button><div id="el"></div>`;
   $('#envnew', p).onclick = () => openTab({ mode: 'ultra' }).then(rerender);
@@ -709,9 +739,9 @@ panels.envs = async (p) => {
     const dot=r.querySelector('.dot');if(/^#[0-9a-f]{6}$/i.test(env.color||''))dot.style.setProperty('--c',env.color);
     const a = h('div', 'actions');
     const ob = h('button', 'btn', 'Открыть'); ob.onclick = () => { const ex = S.tabs.find((t) => t.env && t.env.id === env.id); if (ex) activate(ex.id); else openTab({ mode: 'ultra', env }); rerender(); };
-    const rb = h('button', 'icon-btn', '✎'); rb.title = 'Переименовать';
+    const rb = h('button', 'icon-btn', '✎'); rb.title = 'Переименовать';rb.setAttribute('aria-label','Переименовать среду '+env.name);
     rb.onclick = async () => { const v = await modal({ title: 'Название среды', fields: [{ value: env.name }] }); if (v && v[0].trim()) { const changed=await nova.envs.rename(env.id,v[0]);if(!changed){toast('Не удалось сохранить имя среды');return;} await refreshEnvs(); S.tabs.forEach((t) => { if (t.env && t.env.id === env.id) t.env.name=changed.name; }); renderTabs(); updateBadge(cur()); rerender(); } };
-    const db = h('button', 'icon-btn', svg('trash', 16)); db.title = 'Удалить среду полностью';
+    const db = h('button', 'icon-btn', svg('trash', 16)); db.title = 'Удалить среду полностью';db.setAttribute('aria-label','Удалить среду '+env.name);
     db.onclick = async () => {
       if (!(await modal({ title: `Удалить «${env.name}»?`, text: 'Будут очищены cookie, входы и данные сайтов этой среды. Сохранённые записи менеджера паролей останутся. Это нельзя отменить.', ok: 'Удалить', danger: true }))) return;
       for (const t of S.tabs.filter((x) => x.env && x.env.id === env.id)) await closeTab(t.id);
@@ -725,9 +755,9 @@ panels.envs = async (p) => {
   }
 };
 
-panels.vault=async(p)=>{
+panels.vault=async(p,renderEpoch=panelEpoch)=>{
   const epoch=vaultEpoch;const st=await Promise.resolve(nova.vault.status()).catch(()=>null);
-  if(epoch!==vaultEpoch||S.panel!=='vault')return;
+  if(renderEpoch!==panelEpoch||epoch!==vaultEpoch||S.panel!=='vault')return;
   clearVaultExpiry();
   p.innerHTML=panelHeader('Сохранённые пароли')+'<p class="sub">Добавляйте пароли вручную. Они шифруются хранилищем ОС; PIN ограничивает доступ в интерфейсе. Автосохранение и автозаполнение выключены.</p><div id="vb"></div>';
   const b=$('#vb',p);
@@ -740,7 +770,7 @@ panels.vault=async(p)=>{
   const toolbar=h('div','actions vault-toolbar'),add=h('button','btn primary','Добавить пароль'),lock=h('button','btn','Заблокировать');
   add.onclick=()=>void manualPassword(b);lock.onclick=()=>void lockVaultView();toolbar.append(add,lock);b.appendChild(toolbar);
   const items=await Promise.resolve(nova.vault.list()).catch(()=>null);
-  if(epoch!==vaultEpoch||S.panel!=='vault'||!b.isConnected)return;
+  if(renderEpoch!==panelEpoch||epoch!==vaultEpoch||S.panel!=='vault'||!b.isConnected)return;
   if(!Array.isArray(items)){void lockVaultView();return;}
   if(!items.length)b.appendChild(h('p','sub','Сохранённых паролей нет.'));
   for(const it of items){
@@ -808,11 +838,42 @@ panels.settings = (p) => {
     <label for="se">Поисковая система</label>
     <select class="field" id="se" style="margin-top:6px">${Object.entries(ENG).map(([k, v]) => `<option value="${k}"${k === cfg.engine ? ' selected' : ''}>${v[0]}</option>`).join('')}</select>
     <label class="chk"><input type="checkbox" id="une"${cfg.ultraNewEnv ? ' checked' : ''}><span>Ссылки из вкладки Ultra открывать в новой изолированной среде. Касается явно выбранных ссылок. Сайтовые всплывающие окна временно заблокированы; вход через них может не работать.</span></label>
-    <p class="sub">Горячие клавиши: Ctrl+T новая вкладка, Ctrl+Shift+N инкогнито, Ctrl+Shift+U Ultra, Ctrl+W закрыть, Ctrl+Shift+T вернуть закрытую обычную вкладку, Ctrl+L адрес, Ctrl+F поиск на странице, Ctrl+плюс, Ctrl+минус и Ctrl+0 масштаб вкладки, F12 инструменты.</p>`;
+    `;
   const recovery=$('#session-replace',p);if(recovery)recovery.onclick=async()=>{if(!await modal({title:'Заменить старую сессию?',text:'Список старых вкладок будет заменён текущими. Данные сайтов, история и пароли не очищаются.',ok:'Заменить',danger:true}))return;S.sessionReadOnly=false;if(persist())toast('Текущая сессия сохранена');rerender();};
   renderThemePicker(p);
   $('#se', p).onchange = (e) => { cfg.engine = e.target.value; saveCfg();refreshLocalStarts(); };
   $('#une', p).onchange = (e) => { cfg.ultraNewEnv = e.target.checked; saveCfg(); };
+};
+
+/* ============ справка по существующим командам ============ */
+// The guide is read-only. Add new entries only alongside working handlers.
+const SHORTCUTS=[
+  ['Вкладки',[
+    ['Новая вкладка','Ctrl + T'],['Инкогнито','Ctrl + Shift + N'],['Отдельный профиль Ultra','Ctrl + Shift + U'],
+    ['Закрыть вкладку','Ctrl + W'],['Вернуть закрытую обычную вкладку','Ctrl + Shift + T'],
+    ['Следующая вкладка','Ctrl + Tab'],['Предыдущая вкладка','Ctrl + Shift + Tab'],
+    ['Выбор вкладки в полосе вкладок','← / →, Home / End']
+  ]],['Навигация',[
+    ['Адресная строка','Ctrl + L'],['Обновить','Ctrl + R'],['Назад','Alt + ←'],['Вперёд','Alt + →']
+  ]],['Поиск на странице',[
+    ['Открыть поиск','Ctrl + F'],['Следующее совпадение','Enter / F3'],['Предыдущее совпадение','Shift + Enter / Shift + F3']
+  ]],['Управление интерфейсом',[
+    ['Следующий элемент','Tab'],['Предыдущий элемент','Shift + Tab'],['Закрыть открытый поиск, меню или панель','Esc'],
+    ['Увеличить / уменьшить масштаб вкладки','Ctrl + + / Ctrl + −'],['Сбросить масштаб вкладки','Ctrl + 0'],['Инструменты разработчика','F12']
+  ]]
+];
+panels.shortcuts=(p)=>{
+  p.innerHTML=panelHeader('Горячие клавиши')+'<p class="sub">Сочетания для Windows. Поиск, вкладки и настройки доступны с клавиатуры.</p>';
+  for(const [group,items] of SHORTCUTS){
+    const header=h('h3');header.textContent=group;
+    const dl=h('dl','shortcut-list');
+    for(const [label,keys] of items){
+      const row=h('div','shortcut-row'),dt=h('dt'),dd=h('dd'),kbd=h('kbd');
+      dt.textContent=label;kbd.textContent=keys;dd.append(kbd);row.append(dt,dd);dl.append(row);
+    }
+    p.append(header,dl);
+  }
+  const note=h('p','sub');note.textContent='Enter и Shift + Enter переключают совпадения, когда открыт поиск на странице. Инкогнито и Ultra из списка закрытых вкладок не восстанавливаются.';p.append(note);
 };
 
 /* ============ команды и события ============ */
@@ -824,6 +885,7 @@ const newMenu = (anchor) => popupMenu(anchor, [
 
 function cmd(c) {
   if(activeModal)return;
+  activeMenu?.close(false);
   const t = cur(), i = S.tabs.indexOf(t);
   switch (c) {
     case 'zoomin': void shortcutZoom('in');break;
@@ -838,9 +900,13 @@ function cmd(c) {
     case 'newincog': openTab({ mode: 'incognito' }); break;
     case 'newultra': openTab({ mode: 'ultra' }); break;
     case 'close': if (t) closeTab(t.id); break;
-    case 'next': if (S.tabs.length) activate(S.tabs[(i + 1) % S.tabs.length].id); break;
-    case 'prev': if (S.tabs.length) activate(S.tabs[(i - 1 + S.tabs.length) % S.tabs.length].id); break;
-    case 'addr': $('#addr').focus(); break;
+    case 'next': case 'prev': {
+      if(!S.tabs.length)break;
+      if(S.panel)closePanel(false);closeFind(false);if(document.activeElement===$('#addr'))$('#addr').blur();
+      const target=S.tabs[(i+(c==='next'?1:-1)+S.tabs.length)%S.tabs.length];activate(target.id);
+      $('#tabs .active')?.focus();break;
+    }
+    case 'addr': if(S.panel)closePanel(false);closeFind(false);$('#addr').focus();$('#addr').select();break;
     case 'reload': reloadCurrent();break;
     case 'back': nativeHistory(t,'back');break;
     case 'forward': nativeHistory(t,'forward');break;
@@ -878,14 +944,15 @@ async function init() {
     {icon:'download',label:'Загрузки',fn:()=>showPanel('downloads')},
     {icon:'layers',label:'Профили Ultra',fn:()=>showPanel('envs')},
     {icon:'lock',label:'Сохранённые пароли',fn:()=>showPanel('vault')},null,
-    {icon:'gear',label:'Настройки',fn:()=>showPanel('settings')}
+    {icon:'gear',label:'Настройки',fn:()=>showPanel('settings')},
+    {icon:'info',label:'Горячие клавиши',fn:()=>showPanel('shortcuts')}
   ]);
   $('#siteinfo').onclick=()=>{
     const t=cur(),u=t&&!t.loading&&!t.mainPending&&!t.failed&&!isStart(t.committedUrl)?safeWebUrl(t.committedUrl):null;
     const text=t?.failed||t?.loading||t?.mainPending?'Соединение с сайтом ещё не подтверждено.':u?(new URL(u).protocol==='https:'?'HTTPS шифрует соединение, но не гарантирует, что сайт безопасен.':'HTTP не шифрует данные. Не вводите пароли или платёжные данные.')+'\n'+new URL(u).origin:'Стартовая страница хранится локально. Запрос отправляется выбранной поисковой системе только после ввода.';
     modal({title:'Сведения о странице',text,ok:'Закрыть',cancel:''});
   };
-  const hideSensitive=()=>{vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);if(S.panel==='vault')closePanel();else void nova.vault.lock().catch(()=>{});};
+  const hideSensitive=()=>{vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);if(S.panel==='vault')closePanel(false);else void nova.vault.lock().catch(()=>{});};
   window.addEventListener('blur',hideSensitive);document.addEventListener('visibilitychange',()=>{if(document.hidden){hideSensitive();closeFind(false);}});
   document.addEventListener('keydown',e=>{
     if(activeModal||$('#overlay').classList.contains('on'))return;
@@ -896,7 +963,7 @@ async function init() {
     else if(e.key.toLowerCase()==='f'&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey){e.preventDefault();openFind();}
     else if(F.open&&e.key==='Escape'){e.preventDefault();closeFind();}
     else if(F.open&&e.key==='F3'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();stepFind(e.shiftKey?'prev':'next');}
-    else if(e.key==='Escape'&&S.panel)closePanel();
+    else if(e.key==='Escape'&&S.panel){e.preventDefault();closePanel();}
   });
 
   $('#newtab').onclick = () => openTab();
@@ -910,7 +977,7 @@ async function init() {
   addr.onfocus = () => addr.select();
   addr.onkeydown = (e) => {
     if (e.key === 'Enter') { const u = toUrl(addr.value); addr.blur(); if (u) navigate(u); }
-    else if (e.key === 'Escape') { addr.blur(); setAddr(cur()); }
+    else if (e.key === 'Escape') { e.preventDefault();addr.blur();setAddr(cur());focusActiveSurface(); }
   };
   addr.onblur = () => setAddr(cur());
 
