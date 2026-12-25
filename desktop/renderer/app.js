@@ -367,32 +367,61 @@ function recordNavigation(t,target,inPage=false,title=null){
 }
 
 function bindWebview(t) {
-  const wv=t.wv,on=(ev,fn)=>wv.addEventListener(ev,e=>{if(S.tabs.includes(t))fn(e);});
-  on('dom-ready',()=>{t.ready=true;try{t.wcId=wv.getWebContentsId();}catch{}if(t.id===S.active){updateNav();void syncFindGuest();}});
+  const wv=t.wv,on=(ev,fn)=>wv.addEventListener(ev,e=>{if(S.tabs.includes(t)&&t.wv===wv)fn(e);});
+  on('dom-ready',()=>{try{const id=wv.getWebContentsId();if(t.wcId!==null&&t.wcId!==id){if(TimurNavigation.quarantineRawStop(t,null)&&F.tab===t)closeFind(false);redrawNavigation(t);return;}t.wcId=id;t.ready=true;}catch{return;}if(!reconcileExplicit(t,wv))reconcileRaw(t,wv);if(t.id===S.active){updateNav();void syncFindGuest();}});
   on('did-start-navigation',e=>{
     if(e.isMainFrame!==true)return;
+    if(TimurNavigation.explicitCurrent(t,t.navGeneration)){
+      if(!ownedGuest(t,wv,t.explicitLoadGuestId))return;
+      if(TimurNavigation.explicitStart(t,t.navGeneration,nativeTarget(e.url)))observeExplicit(t,wv);
+      return; // unrelated/duplicate starts cannot replace an explicit pending generation
+    }
+    if(!TimurNavigation.rawAllowed(t)||t.ready&&!ownedGuest(t,wv,t.wcId))return;
     if(F.tab===t)closeFind(false);
+    if(t.mainPending&&!t.expectedStart&&!t.awaitingMainStart)return; // raw start cannot replace unresolved generation
     if(TimurNavigation.started(t,nativeTarget(e.url)))redrawNavigation(t);
   });
-  on('did-redirect-navigation',e=>{if(e.isMainFrame===true&&TimurNavigation.redirect(t,nativeTarget(e.url)))redrawNavigation(t);});
-  on('did-start-loading',()=>{if(!t.failed){t.loading=true;redrawNavigation(t);}});
-  on('did-stop-loading',()=>{t.loading=false;redrawNavigation(t);});
+  on('did-redirect-navigation',e=>{
+    if(e.isMainFrame!==true)return;
+    if(TimurNavigation.explicitCurrent(t,t.navGeneration)){
+      if(ownedGuest(t,wv,t.explicitLoadGuestId)&&TimurNavigation.explicitRedirect(t,t.navGeneration,nativeTarget(e.url)))observeExplicit(t,wv);
+      return;
+    }
+    if(!TimurNavigation.rawAllowed(t)||t.errorBackPending||t.ready&&!ownedGuest(t,wv,t.wcId))return;
+    if(TimurNavigation.redirect(t,nativeTarget(e.url)))redrawNavigation(t);
+  });
+  on('did-start-loading',()=>{if(!t.failed){t.loading=true;observeExplicit(t,wv);redrawNavigation(t);}});
+  on('did-stop-loading',()=>{
+    const reconciled=reconcileExplicit(t,wv)||reconcileRaw(t,wv);
+    const snap=inspectGuest(t,wv,t.wcId);
+    if(!reconciled&&!t.errorBackPending&&TimurNavigation.quarantineRawStop(t,snap)){if(F.tab===t)closeFind(false);}
+    else if(snap)t.loading=snap.loading;
+    redrawNavigation(t);
+  });
   on('page-title-updated',e=>{
-    if(t.failed||t.mainPending)return;
-    t.title=typeof e.title==='string'?e.title:'';renderTabs();
+    if(t.failed||t.mainPending||!TimurNavigation.rawAllowed(t))return;
+    const snap=inspectGuest(t,wv,t.wcId);if(!snap||snap.loading!==false||snap.actual!==t.committedUrl)return;
+    t.title=typeof snap.title==='string'?snap.title:'';renderTabs();
     if(t.mode==='normal'&&!isStart(t.committedUrl)&&safeWebUrl(t.committedUrl))nova.history.add(t.committedUrl,t.title);
   });
   const nav=(e,inPage=false)=>{
     if(e.isMainFrame===false)return;
-    // Electron does not expose a unique navigation ID in these events.
-    // For explicit loadURL, wait for that call's generation-bound Promise,
-    // rather than accepting a late A→B→A event solely by matching its URL.
-    if(t.explicitLoadGeneration===t.navGeneration)return;
-    recordNavigation(t,nativeTarget(e.url),inPage);
+    const target=nativeTarget(e.url);
+    if(TimurNavigation.explicitCurrent(t,t.navGeneration)){
+      if((!inPage||e.isMainFrame===true)&&ownedGuest(t,wv,t.explicitLoadGuestId)&&TimurNavigation.explicitCommitEvidence(t,t.navGeneration,target))reconcileExplicit(t,wv);
+      return;
+    }
+    if(TimurNavigation.rawAllowed(t)&&(!t.ready||ownedGuest(t,wv,t.wcId))&&(!inPage||e.isMainFrame===true)&&TimurNavigation.rawEvidence(t,target,inPage))reconcileRaw(t,wv);
   };
   on('did-navigate',e=>nav(e));on('did-navigate-in-page',e=>nav(e,true));
   on('did-fail-load',e=>{
-    if(e.isMainFrame!==true||t.explicitLoadGeneration===t.navGeneration)return;
+    if(e.isMainFrame!==true)return;
+    if(TimurNavigation.explicitCurrent(t,t.navGeneration)){
+      if(ownedGuest(t,wv,t.explicitLoadGuestId)&&TimurNavigation.explicitFailureEvidence(t,t.navGeneration,nativeTarget(e.validatedURL),e.errorCode))reconcileExplicit(t,wv);
+      return;
+    }
+    if(!TimurNavigation.rawAllowed(t)||t.ready&&!ownedGuest(t,wv,t.wcId))return;
+    if(t.errorBackPending&&t.attemptedUrl===nativeTarget(e.validatedURL)&&Number.isInteger(e.errorCode)&&e.errorCode<0&&e.errorCode!==-3)TimurNavigation.retireRaw(t);
     if(TimurNavigation.fail(t,nativeTarget(e.validatedURL),e.errorCode)){if(F.tab===t)closeFind(false);t.title='';redrawNavigation(t);}
   });
 }
@@ -418,6 +447,7 @@ async function closeTab(id) {
   const i = S.tabs.findIndex((t) => t.id === id);
   if (i < 0) return;
   const t = S.tabs[i];
+  clearExplicitLoad(t);
   if(F.tab===t)closeFind(false);
   if(S.active===id)reopenContextEpoch++;
   t.wv.remove(); S.tabs.splice(i,1);rememberClosed(t);
@@ -475,11 +505,15 @@ function setAddr(t) {
   a.value = t && !isStart(t.url) ? t.url : '';
 }
 
+function verifiedLive(t){
+  return !!t&&TimurNavigation.verifiedCommitted(t,inspectGuest(t,t.wv,t.wcId),t.wcId);
+}
 function updateSiteState(t){
   const b=$('#siteinfo'),label=$('#site-label'),u=t&&!isStart(t.committedUrl)?safeWebUrl(t.committedUrl):null;
   b.classList.remove('safe','insecure');label.textContent='';
   if(t?.failed){b.innerHTML=svg('warning',16);b.classList.add('insecure');b.title='Ошибка загрузки: соединение не подтверждено';}
   else if(t?.loading||t?.mainPending){b.innerHTML=svg('globe',16);b.title='Загрузка: соединение ещё не подтверждено';}
+  else if(!verifiedLive(t)){b.innerHTML=svg('globe',16);b.title='Соединение с сайтом не подтверждено';}
   else if(!u){b.innerHTML=svg('globe',16);b.title='Локальная стартовая страница';}
   else {const https=new URL(u).protocol==='https:';b.innerHTML=svg(https?'lock':'warning',16);b.classList.add(https?'safe':'insecure');
     b.title=https?'HTTPS — зашифрованное соединение':'HTTP — соединение не зашифровано';if(!https)label.textContent='HTTP';}
@@ -496,8 +530,8 @@ function updateBadge(t) {
 function updateNav() {
   const t = cur(); let back = false, fwd = false, loading = false;
   if (t) {
-    loading = t.loading;
-    if (t.ready) { try { back = t.wv.canGoBack(); fwd = t.wv.canGoForward(); } catch { /* ignore */ } }
+    loading = t.loading||t.mainPending;
+    if (t.ready&&TimurNavigation.nativeCommandAllowed(t,inspectGuest(t,t.wv,t.wcId),t.wcId)) { try { back = (!t.failed||!!t.provenFailure&&t.provenFailure.actual===t.provenFailure.target&&!!nova.recoverBack)&&t.wv.canGoBack(); fwd = !t.failed&&t.wv.canGoForward(); } catch { /* ignore */ } }
   }
   $('#back').disabled = !back; $('#fwd').disabled = !fwd;
   $('#reload').innerHTML = svg(loading ? 'close' : 'reload');
@@ -510,44 +544,116 @@ function updateLoadError(t,back){
   const show=!!t?.failed;$('#load-error').hidden=!show;$('#views').classList.toggle('load-failed',show);
   $('#error-retry').disabled=!show||!safeWebUrl(t.failedUrl);$('#error-back').disabled=!show||!back;
 }
+// A short post-Promise watchdog can ONLY fail, never authorize a commit.
+const EXPLICIT_COMMIT_GRACE_MS=4000;
+function clearExplicitLoad(t,verified=false){clearTimeout(t.explicitCommitTimer);t.explicitCommitTimer=null;TimurNavigation.clearExplicit(t,verified);}
+function ownedGuest(t,wv,guestId){
+  if(!t||!S.tabs.includes(t)||t.wv!==wv||!t.ready||!Number.isSafeInteger(guestId)||guestId<=0||t.wcId!==guestId)return false;
+  try{return wv.getWebContentsId()===guestId;}catch{return false;}
+}
+function inspectGuest(t,wv,guestId){
+  if(!ownedGuest(t,wv,guestId))return null;
+  try{const actual=nativeTarget(wv.getURL()),loading=wv.isLoadingMainFrame()!==false;let title=null;try{title=wv.getTitle();}catch{}return {ready:true,guestId,actual,loading,title};}catch{return null;}
+}
+function observeExplicit(t,wv){
+  if(!TimurNavigation.explicitCurrent(t,t.navGeneration))return null;
+  const snapshot=inspectGuest(t,wv,t.explicitLoadGuestId);if(!snapshot)return null;
+  TimurNavigation.explicitObserve(t,t.navGeneration,snapshot.actual,snapshot.loading);return snapshot;
+}
+function reconcileExplicit(t,wv){
+  const snapshot=observeExplicit(t,wv);if(!snapshot)return false;
+  const terminal=TimurNavigation.provenTerminalFailure(t,t.navGeneration,snapshot);
+  if(terminal){
+    const token=t.explicitAttempt;
+    clearExplicitLoad(t,true);t.attemptedUrl=terminal.target;
+    if(!TimurNavigation.fail(t,terminal.target,terminal.code))return false;
+    t.provenFailure={...terminal,generation:token.generation};redrawNavigation(t);return true;
+  }
+  const target=TimurNavigation.authorizeExplicitCommit(t,t.navGeneration,snapshot);if(!target)return false;
+  t.loading=false;if(!recordNavigation(t,target,false,snapshot.title))return false;
+  clearExplicitLoad(t,true);redrawNavigation(t);return true;
+}
+function reconcileRaw(t,wv){
+  const snapshot=inspectGuest(t,wv,t.wcId),ev=TimurNavigation.rawFinal(t,snapshot,t.wcId);
+  if(!ev)return false;t.loading=false;return recordNavigation(t,ev.target,ev.inPage,snapshot.title);
+}
+function cancelRaw(t,wv){
+  const target=t.attemptedUrl;
+  if(t.mainPending)TimurNavigation.retireRaw(t);
+  else t.retiredOverflow=true;
+  TimurNavigation.cancel(t); // revoke before callbacks; raw quarantine prevents stale native commit
+  try{wv.stop();}catch{}
+  /* A raw operation has no Promise identity. Even an idle old URL cannot prove that a late native commit is impossible. */
+  TimurNavigation.begin(t,target);TimurNavigation.fail(t,target,-1);
+  redrawNavigation(t);
+}
+function cancelExplicit(t,wv,stopNative=false){
+  clearExplicitLoad(t);
+  // Native stop lacks a completion receipt; keep the error surface until a new explicit proof.
+  TimurNavigation.fail(t,t.attemptedUrl,-1);
+  if(stopNative)try{wv.stop();}catch{} // generation revoked before native stop callbacks
+  redrawNavigation(t);
+}
 function navigateTab(t,target){
-  if(!t||!S.tabs.includes(t)||!target)return;
+  if(!t||!S.tabs.includes(t)||!target||t.errorBackPending)return;
+  const wv=t.wv,before=inspectGuest(t,wv,t.wcId);if(!before){toast('Вкладка ещё не готова. Повторите действие.');return;}
+  // Already verified same document is a no-op, not an ambiguous same-URL load. Reload remains explicit Ctrl+R/toolbar.
+  if(!t.mainPending&&!t.failed&&before.loading===false&&before.actual===target&&t.committedUrl===target){try{wv.focus();}catch{}return;}
   if(F.tab===t)closeFind(false);
-  const generation=TimurNavigation.begin(t,target,true);t.explicitLoadGeneration=generation;redrawNavigation(t);
-  const current=()=>S.tabs.includes(t)&&t.navGeneration===generation&&t.mainPending;
+  clearTimeout(t.explicitCommitTimer);t.explicitCommitTimer=null;
+  const token=TimurNavigation.beginExplicit(t,target,before.guestId,before.actual),generation=token.generation;redrawNavigation(t);
+  const current=()=>S.tabs.includes(t)&&t.wv===wv&&TimurNavigation.explicitCurrent(t,generation);
   const fail=error=>{
-    if(!current())return;
-    t.explicitLoadGeneration=null;
-    if(error?.code==='ERR_ABORTED'||error?.errno===-3){TimurNavigation.cancel(t);redrawNavigation(t);return;}
-    if(TimurNavigation.fail(t,t.attemptedUrl,Number.isInteger(error?.errno)&&error.errno<0?error.errno:-1))redrawNavigation(t);
+    const rejection=TimurNavigation.decodeGuestLoadFailure(token,error),rejectionCode=rejection?.code,aborted=rejectionCode===-3;
+    TimurNavigation.explicitPromise(token,aborted?'aborted':'failed',rejectionCode,rejection?.target);
+    if(!current()){if(S.tabs.includes(t)&&t.wv===wv)reconcileExplicit(t,wv);return;}
+    if(aborted){cancelExplicit(t,wv);return;}
+    if(reconcileExplicit(t,wv))return;
+    t.explicitCommitTimer=setTimeout(()=>{
+      if(!current())return;clearExplicitLoad(t);
+      if(TimurNavigation.fail(t,t.attemptedUrl,Number.isInteger(rejectionCode)&&rejectionCode<0&&rejectionCode!==-3?rejectionCode:-1))redrawNavigation(t);
+    },EXPLICIT_COMMIT_GRACE_MS);
   };
   const success=()=>{
-    if(!current())return;
-    t.explicitLoadGeneration=null;
-    // Confirm the live native guest URL, not a stale event payload or a
-    // renderer-supplied error description. Unknown/mismatched URL is not safe.
-    let actual=null,title=null;
-    try{actual=nativeTarget(t.wv.getURL());title=t.wv.getTitle();}catch{}
-    if(!recordNavigation(t,actual,false,title)){
-      if(TimurNavigation.fail(t,t.attemptedUrl,-1))redrawNavigation(t);
-    }
+    TimurNavigation.explicitPromise(token,'resolved');
+    if(!current()){if(S.tabs.includes(t)&&t.wv===wv)reconcileExplicit(t,wv);return;}
+    if(reconcileExplicit(t,wv))return; // identical gate for early/late/redirect commits
+    t.explicitCommitTimer=setTimeout(()=>{
+      if(!current()||!TimurNavigation.awaitingExplicit(t))return;
+      clearExplicitLoad(t);if(TimurNavigation.fail(t,t.attemptedUrl,-1))redrawNavigation(t);
+    },EXPLICIT_COMMIT_GRACE_MS);
   };
-  try{Promise.resolve(t.wv.loadURL(target)).then(success,fail);}
-  catch{t.explicitLoadGeneration=null;try{t.wv.setAttribute('src',target);}catch{fail(null);}}
+  try{Promise.resolve(wv.loadURL(target)).then(success,fail);}
+  catch{fail(null);} // do not bypass the owned Promise by falling back to src
 }
 function navigate(u,home=false){const t=cur();if(!t)return;navigateTab(t,home?startUrl(t.mode):safeWebUrl(u));}
 function retryFailed(){const t=cur(),u=t?.failed?safeWebUrl(t.failedUrl):null;if(u){navigateTab(t,u);try{t.wv.focus();}catch{}}}
+function nativeErrorBack(t){
+  const before=inspectGuest(t,t.wv,t.wcId),proof=t.provenFailure,target=nativeTarget(t.committedUrl);
+  if(cur()!==t||!t.failed||!proof||proof.generation!==t.navGeneration||!target||!proof.target||!proof.actual||proof.actual!==proof.target||!TimurNavigation.nativeCommandAllowed(t,before,t.wcId)||before.actual!==proof.actual||!nova.recoverBack)return;
+  const wv=t.wv,generation=TimurNavigation.begin(t,target,true);const request={generation,accepted:false};t.errorBackPending=request;redrawNavigation(t);
+  const current=()=>S.tabs.includes(t)&&t.wv===wv&&t.mainPending&&t.navGeneration===generation&&t.errorBackPending===request;
+  const deny=()=>{if(current()){TimurNavigation.retireRaw(t);TimurNavigation.fail(t,target,-1);t.errorBackPending=null;redrawNavigation(t);}};
+  const timer=setTimeout(deny,EXPLICIT_COMMIT_GRACE_MS);
+  Promise.resolve().then(()=>current()?nova.recoverBack(before.guestId,proof.target,target):false).then(ok=>{
+    if(!current()){clearTimeout(timer);return;}
+    if(ok!==true){clearTimeout(timer);deny();return;}
+    request.accepted=true;
+    if(reconcileRaw(t,wv))clearTimeout(timer);
+  },()=>{clearTimeout(timer);deny();});
+}
 function nativeHistory(t,kind){
-  if(!t?.ready)return;
+  if(!t?.ready||!TimurNavigation.nativeCommandAllowed(t,inspectGuest(t,t.wv,t.wcId),t.wcId))return;
+  if(t.failed){if(kind==='back')nativeErrorBack(t);return;}
   try{
     if(kind==='back'&&!t.wv.canGoBack()||kind==='forward'&&!t.wv.canGoForward())return;
     if(F.tab===t)closeFind(false);
-    const fromError=t.failed;TimurNavigation.begin(t,null,false,true);redrawNavigation(t);
+    const fromError=t.failed;clearExplicitLoad(t);TimurNavigation.begin(t,null,false,true);redrawNavigation(t);
     if(kind==='back')t.wv.goBack();else t.wv.goForward();
     if(fromError)try{t.wv.focus();}catch{}
-  }catch{TimurNavigation.cancel(t);redrawNavigation(t);}
+  }catch{cancelRaw(t,t.wv);}
 }
-function reloadCurrent(){const t=cur();if(t?.failed){retryFailed();return;}if(!t?.ready)return;const u=nativeTarget(t.committedUrl);if(!u)return;if(F.tab===t)closeFind(false);TimurNavigation.begin(t,u,true);redrawNavigation(t);try{t.wv.reload();}catch{TimurNavigation.cancel(t);redrawNavigation(t);}}
+function reloadCurrent(){const t=cur();if(!t?.ready||t.mainPending)return;if(t.failed){retryFailed();return;}if(!TimurNavigation.nativeCommandAllowed(t,inspectGuest(t,t.wv,t.wcId),t.wcId))return;const u=nativeTarget(t.committedUrl);if(!u)return;if(F.tab===t)closeFind(false);clearExplicitLoad(t);TimurNavigation.begin(t,u,true);redrawNavigation(t);try{t.wv.reload();}catch{cancelRaw(t,t.wv);}}
 function refreshLocalStarts(){
   for(const t of S.tabs)if(t.ready&&!t.loading&&!t.mainPending&&!t.failed&&isStart(t.url)&&isStart(t.committedUrl))navigateTab(t,startUrl(t.mode));
 }
@@ -703,7 +809,7 @@ $('#panel').addEventListener('click',e=>{if(e.target.closest('.panel-close'))clo
 /* Ordinary bookmarks: explicit local save, no private tab capture or suggestions. */
 const bookmarkMessages={unavailable:'Закладки доступны только для обычных страниц.',stale:'Страница или список изменились. Повторите действие.',storage:'Не удалось подтвердить сохранение. Закладки доступны только для чтения.',capacity:'Достигнут предел закладок.',duplicate:'Эта страница уже в закладках.',invalid:'Проверьте название закладки.'};
 const bookmarkNotice=result=>toast(bookmarkMessages[result?.reason]||'Не удалось выполнить действие с закладкой');
-function canBookmark(t){return !!t?.ready&&t.mode==='normal'&&!t.mainPending&&!t.failed&&!isStart(t.committedUrl)&&!!safeWebUrl(t.committedUrl)&&t.committedUrl.length<=4096&&Number.isSafeInteger(t.wcId);}
+function canBookmark(t){return verifiedLive(t)&&t.mode==='normal'&&!isStart(t.committedUrl)&&!!safeWebUrl(t.committedUrl)&&t.committedUrl.length<=4096&&Number.isSafeInteger(t.wcId);}
 let bookmarkAdding=false;
 async function addBookmark(){
   const t=cur();
@@ -1028,8 +1134,8 @@ async function init() {
     {icon:'info',label:'Горячие клавиши',fn:()=>showPanel('shortcuts')}
   ]);
   $('#siteinfo').onclick=()=>{
-    const t=cur(),u=t&&!t.loading&&!t.mainPending&&!t.failed&&!isStart(t.committedUrl)?safeWebUrl(t.committedUrl):null;
-    const text=t?.failed||t?.loading||t?.mainPending?'Соединение с сайтом ещё не подтверждено.':u?(new URL(u).protocol==='https:'?'HTTPS шифрует соединение, но не гарантирует, что сайт безопасен.':'HTTP не шифрует данные. Не вводите пароли или платёжные данные.')+'\n'+new URL(u).origin:'Стартовая страница хранится локально. Запрос отправляется выбранной поисковой системе только после ввода.';
+    const t=cur(),verified=verifiedLive(t),u=verified&&!isStart(t.committedUrl)?safeWebUrl(t.committedUrl):null;
+    const text=!verified?'Соединение с сайтом ещё не подтверждено.':u?(new URL(u).protocol==='https:'?'HTTPS шифрует соединение, но не гарантирует, что сайт безопасен.':'HTTP не шифрует данные. Не вводите пароли или платёжные данные.')+'\n'+new URL(u).origin:'Стартовая страница хранится локально. Запрос отправляется выбранной поисковой системе только после ввода.';
     modal({title:'Сведения о странице',text,ok:'Закрыть',cancel:''});
   };
   const hideSensitive=()=>{vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);if(S.panel==='vault')closePanel(false);else{if(S.panel==='bookmarks')closePanel(false);void nova.vault.lock().catch(()=>{});}};
@@ -1051,7 +1157,7 @@ async function init() {
   $('#newtab').oncontextmenu = (e) => { e.preventDefault(); newMenu($('#newtab')); };
   $('#newmenu').onclick = () => newMenu($('#newtab'));
   $('#back').onclick = () => cmd('back'); $('#fwd').onclick = () => cmd('forward');
-  $('#reload').onclick = () => { const t = cur(); if (!t) return; if(t.loading){if(F.tab===t)closeFind(false);TimurNavigation.cancel(t);t.wv.stop();redrawNavigation(t);}else cmd('reload'); };
+  $('#reload').onclick = () => { const t = cur(); if (!t) return; if(t.loading||t.mainPending){if(F.tab===t)closeFind(false);const explicit=TimurNavigation.explicitCurrent(t,t.navGeneration);if(explicit)cancelExplicit(t,t.wv,true);else cancelRaw(t,t.wv);}else cmd('reload'); };
   $('#keybtn').onclick = () => showPanel('vault');
   $('#badge').onclick = () => { const t = cur(); if (t && t.mode === 'ultra') showPanel('envs'); };
   const addr = $('#addr');

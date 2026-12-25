@@ -463,6 +463,19 @@ chromeHandle('guest:active',(_e,id,open,epoch)=>{
   activeFindGuest=wc;activeFindGuestId=wc?id:null;activeFindEpoch=epoch;findPanelActive=!!wc&&open===true;
   return id===null?open===false:!!wc&&typeof open==='boolean';
 });
+// Only a renderer-proven terminal error can request this narrow operation.
+// Independently verify the selected guest's exact current and immediately
+// previous native history entries in one synchronous main-process turn.
+chromeHandle('guest:recover-back',(_e,id,failed,target)=>{
+  const wc=ownedGuest(id);
+  if(!wc||wc!==activeFindGuest||!win?.isFocused()||!win.isVisible()||!webUrl(failed)||(!webUrl(target)&&!exactLocalPage(target,START_URL))||failed===target)return false;
+  try{
+    if(wc.isLoadingMainFrame()||wc.getURL()!==failed)return false;
+    const nh=wc.navigationHistory,index=nh?.getActiveIndex();
+    if(!Number.isSafeInteger(index)||index<1||!nh.canGoBack()||nh.getEntryAtIndex(index)?.url!==failed||nh.getEntryAtIndex(index-1)?.url!==target)return false;
+    nh.goBack();return true;
+  }catch{return false;}
+});
 chromeHandle('guest:zoom',(_e,id,action)=>nativeZoom(ownedGuest(id),action));
 chromeHandle('bookmark:prepare',(_e,id,epoch)=>{
   pendingBookmark=null;
