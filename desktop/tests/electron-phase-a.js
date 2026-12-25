@@ -46,11 +46,16 @@ app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('host-resolver-rules','MAP * ~NOTFOUND, EXCLUDE 127.0.0.1');
 assert.equal(app.commandLine.hasSwitch('no-sandbox'),false);
 let offline=true,offlineRequests=0,rapidRequests=0,pageRequested=false,pageResponseFinished=false;
+let rapidFirstClosed=false,rapidFirstDestroyed=false,rapidLaterFinished=false,rapidBRequested=false;
 let server;server=http.createServer((req,res)=>{
  if(req.url==='/health'){res.writeHead(200,{'Content-Type':'text/plain','Cache-Control':'no-store'});res.end('SYNTHETIC_HTTP_READY');return;}
  if(req.url==='/page'){pageRequested=true;res.once('finish',()=>{pageResponseFinished=true;});}
+ if(req.url==='/rapid-b')rapidBRequested=true;
  if(req.url==='/rapid-a'){
-  const n=++rapidRequests;setTimeout(()=>{if(res.destroyed)return;if(n===1){res.destroy();return;}res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end('<title>Rapid current A</title><p>Current local response</p>');},n===1?600:250);return;
+  const n=++rapidRequests;
+  if(n===1)res.once('close',()=>{rapidFirstClosed=true;});
+  else res.once('finish',()=>{rapidLaterFinished=true;});
+  setTimeout(()=>{if(res.destroyed)return;if(n===1){rapidFirstDestroyed=true;res.destroy();return;}res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end('<title>Rapid current A</title><p>Current local response</p>');},n===1?600:250);return;
  }
  if(req.url==='/offline'){offlineRequests++;if(offline){res.destroy();return;}}
  res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
@@ -202,10 +207,67 @@ async function run(){
  await until(async()=>!await visible('#load-error')&&!(await guest()).isLoading()&&(await guest()).getURL()===base+'/back-good','native Back success');offline=false;
  // Actual rapid A→B→A: first request is held, latest A returns successful.
  // Chromium may cancel old A with ERR_ABORTED rather than emit late failure.
- mark('ACTUAL_RAPID_A_B_A');await go(base+'/rapid-a');await until(()=>rapidRequests>=1,'first delayed A');
- await go(base+'/rapid-b');await go(base+'/rapid-a');
- await until(async()=>rapidRequests>=2&&!(await guest()).isLoading()&&(await guest()).getURL()===base+'/rapid-a'&&!await visible('#load-error'),'latest rapid A');
- await sleep(650);assert.equal(await visible('#load-error'),false);
+ mark('ACTUAL_RAPID_A_B_A');
+ const rapidA=base+'/rapid-a',rapidB=base+'/rapid-b',rapidPrior=base+'/back-good';
+ // Observe exactly the existing rapid attempt sequence without changing its
+ // timings, URLs, product handlers, return values, or pass/fail conditions.
+ // Only categorical fixed strings cross back to the hosted log.
+ const rapidObserver=await ui(`(()=>{
+  const t=cur(),wv=t?.wv;const A=${JSON.stringify(rapidA)},B=${JSON.stringify(rapidB)},prior=${JSON.stringify(rapidPrior)};
+  if(!wv)return false;const rows=[],listeners=[];let original=null,wrapped=null,lastGen=t.navGeneration;
+  const cat=value=>value===A?'A':value===B?'B':value===prior?'PRIOR':!value?'NONE':typeof value==='string'&&value.startsWith('file:')?'LOCAL_START':typeof value==='string'&&value.startsWith('http://127.0.0.1:')?'LOOPBACK_OTHER':'OTHER';
+  const flag=(value,yes,no)=>value?yes:no;
+  const snapshot=()=>{
+   const tab=cur(),generation=tab?.navGeneration;let actual='UNAVAILABLE';try{actual=cat(wv.getURL())}catch{}
+   const relation=Number.isSafeInteger(generation)&&Number.isSafeInteger(lastGen)?generation>lastGen?'GEN_ADVANCED':generation===lastGen?'GEN_SAME':'GEN_BACKWARD':'GEN_UNKNOWN';lastGen=generation;
+   return [relation,flag(tab===t,'SAME_TAB','OTHER_TAB'),flag(tab?.ready,'READY','NOT_READY'),flag(tab?.mainPending,'PENDING','NOT_PENDING'),flag(tab?.failed,'FAILED','NOT_FAILED'),flag(tab?.explicitLoadGeneration===generation,'EXPLICIT_CURRENT','EXPLICIT_OTHER'),cat(tab?.url),cat(tab?.committedUrl),cat(tab?.attemptedUrl),cat(tab?.expectedStart),cat(tab?.failedUrl),actual].join('_');
+  };
+  const emit=(event,detail='NONE')=>{if(rows.length<64)rows.push(event+'_'+detail+'_'+snapshot());};
+  for(const name of ['dom-ready','did-start-navigation','did-redirect-navigation','did-navigate','did-navigate-in-page','did-fail-load','did-start-loading','did-stop-loading']){
+   const listen=e=>{const frame=e.isMainFrame===true?'MAIN':e.isMainFrame===false?'SUB':'UNKNOWN';const error=e.errorCode===-3?'ABORTED':Number.isInteger(e.errorCode)&&e.errorCode<0?'NEGATIVE_OTHER':'NO_ERROR';emit(name.toUpperCase().replaceAll('-','_'),frame+'_'+error+'_'+cat(e.validatedURL||e.url));};
+   wv.addEventListener(name,listen);listeners.push([name,listen]);
+  }
+  try{
+   original=wv.loadURL;
+   wrapped=function(...args){
+    const target=cat(args[0]);emit('LOAD_CALL',target);
+    let result;try{result=original.apply(this,args);}catch(e){emit('LOAD_SYNC_THROW',target);throw e;}
+    Promise.resolve(result).then(()=>{emit('PROMISE_RESOLVE_BEFORE_PRODUCT',target);queueMicrotask(()=>emit('PROMISE_RESOLVE_AFTER_PRODUCT',target));},e=>{emit('PROMISE_REJECT_BEFORE_PRODUCT',target+'_'+(e?.code==='ERR_ABORTED'||e?.errno===-3?'ABORTED':'OTHER'));queueMicrotask(()=>emit('PROMISE_REJECT_AFTER_PRODUCT',target));});
+    return result;
+   };
+   wv.loadURL=wrapped;emit(wv.loadURL===wrapped?'PROMISE_OBSERVER_READY':'PROMISE_OBSERVER_UNAVAILABLE');
+  }catch{emit('PROMISE_OBSERVER_UNAVAILABLE');}
+  emit('BEFORE_FIRST_A');
+  window.__qaRapidNav=()=>{const out={rows:[...rows],state:snapshot()};for(const [name,fn] of listeners)wv.removeEventListener(name,fn);try{if(wrapped&&wv.loadURL===wrapped)wv.loadURL=original;}catch{}delete window.__qaRapidNav;return out;};
+  return true;
+ })()`);
+ assert.equal(rapidObserver,true);
+ try{
+  await go(rapidA);await until(()=>rapidRequests>=1,'first delayed A');output('PHASE_A_RAPID_FIRST_A_REQUEST_OBSERVED');
+  await go(rapidB);await go(rapidA);output('PHASE_A_RAPID_B_AND_LATEST_A_SENT');
+  await until(async()=>rapidRequests>=2&&!(await guest()).isLoading()&&(await guest()).getURL()===rapidA&&!await visible('#load-error'),'latest rapid A');
+  await sleep(650);assert.equal(await visible('#load-error'),false);
+ }finally{
+  const log=(code)=>output('PHASE_A_RAPID_DIAG_'+code);
+  log(ready?'FIXTURE_HTTP_READY':'FIXTURE_HTTP_NOT_READY');
+  log(rapidRequests>=1?'FIRST_A_REQUESTED':'FIRST_A_NOT_REQUESTED');
+  log(rapidRequests>=2?'LATER_A_REQUESTED':'LATER_A_NOT_REQUESTED');
+  log(rapidBRequested?'B_REQUESTED':'B_NOT_REQUESTED');
+  log(rapidFirstClosed?'FIRST_A_RESPONSE_CLOSED':'FIRST_A_RESPONSE_NOT_CLOSED');
+  log(rapidFirstDestroyed?'FIRST_A_RESPONSE_DESTROYED_BY_FIXTURE':'FIRST_A_RESPONSE_NOT_DESTROYED_BY_FIXTURE');
+  log(rapidLaterFinished?'LATER_A_RESPONSE_FINISHED':'LATER_A_RESPONSE_NOT_FINISHED');
+  try{
+   const activeId=await ui("document.querySelector('webview.active')?.getWebContentsId()"),g=Number.isSafeInteger(activeId)?webContents.fromId(activeId):null;
+   if(g&&!g.isDestroyed()){log(g.isLoading()?'NATIVE_LOADING':'NATIVE_NOT_LOADING');const final=g.getURL();log(final===rapidA?'NATIVE_FINAL_A':final===rapidB?'NATIVE_FINAL_B':final===rapidPrior?'NATIVE_FINAL_PRIOR':'NATIVE_FINAL_OTHER');}
+   else log('NATIVE_GUEST_UNAVAILABLE');
+  }catch{log('NATIVE_SNAPSHOT_UNAVAILABLE');}
+  try{
+   log(await visible('#load-error')?'RENDERER_ERROR_VISIBLE':'RENDERER_ERROR_HIDDEN');
+   const report=await ui('window.__qaRapidNav()'),safe=x=>typeof x==='string'&&x.length<=230&&/^[A-Z_]+$/.test(x);
+   for(const row of report.rows.slice(0,64))if(safe(row))log('EVENT_'+row);
+   if(safe(report.state))log('FINAL_STATE_'+report.state);
+  }catch{log('RENDERER_SNAPSHOT_UNAVAILABLE');}
+ }
  // Reopen only an explicitly closed ordinary committed page, not start/private.
  mark('ORDINARY_REOPEN');await ui("document.querySelector('#newtab').click()");
  await until(()=>ui("document.querySelectorAll('.tab.normal').length===3"),'open ordinary tab for reopen');

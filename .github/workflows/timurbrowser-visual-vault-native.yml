@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-visual-vault:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-visual-vault-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.created == true && github.event.before == '0000000000000000000000000000000000000000'
+    if: false # Local rapid-navigation diagnostic only; no native retry without separate review and authorization.
     runs-on: windows-latest
     timeout-minutes: 22
     defaults:
