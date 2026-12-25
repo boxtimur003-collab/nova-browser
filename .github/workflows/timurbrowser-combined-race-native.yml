@@ -1,0 +1,103 @@
+# QA-only proposal. Hard-disabled until separate, exact one-line approval.
+name: TimurBrowser exact combined navigation native QA (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-combined-race-ipc-dec25']
+permissions:
+  contents: read
+jobs:
+  native-race:
+    if: false
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact disposable runner, separate activation and product source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/qa/timurbrowser-combined-race-ipc-dec25' -or $env:GITHUB_REPOSITORY -ne 'boxtimur003-collab/nova-browser'){throw 'Exact isolated first attempt only'}
+          if((node --version) -ne 'v24.24.0'){throw 'Node pin mismatch'}
+          if((git rev-parse HEAD) -ne $env:GITHUB_SHA -or (git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Exact nonmerge activation required'}
+          $parent=git rev-parse 'HEAD^1'
+          $event=Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          if($parent -ne $event.before -or $event.after -ne $env:GITHUB_SHA -or $event.ref -ne $env:GITHUB_REF){throw 'Single-use exact parent mismatch'}
+          $workflow='.github/workflows/timurbrowser-combined-race-native.yml'
+          $fixture='desktop/tests/electron-combined-race.js'
+          $activation=@(git diff --name-only 'HEAD^1' HEAD)
+          if($activation.Count -ne 1 -or $activation[0] -ne $workflow){throw 'Activation must change only workflow'}
+          $old=(git show "HEAD^1:${workflow}") -join "`n"
+          $new=(git show "HEAD:${workflow}") -join "`n"
+          $disabled='    if: false'
+          $gate="    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-combined-race-ipc-dec25' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == '$parent'"
+          if(([regex]::Matches($old,'(?m)^    if: false$')).Count -ne 1 -or $new -cne [regex]::Replace($old,'(?m)^    if: false$',$gate)){throw 'Only exact one-line reviewed activation allowed'}
+          $idx=Join-Path $env:RUNNER_TEMP ('tb-race-proof-'+[Guid]::NewGuid().ToString('N'))
+          if((Test-Path -LiteralPath $idx) -or $env:GIT_INDEX_FILE){throw 'Unexpected proof index'}
+          $env:GIT_INDEX_FILE=$idx
+          try{
+            git read-tree HEAD
+            if($LASTEXITCODE -ne 0){throw 'Proof index read failed'}
+            Push-Location (git rev-parse --show-toplevel)
+            try{
+              git update-index --force-remove $workflow $fixture
+              if($LASTEXITCODE -ne 0){throw 'Proof exclusion failed'}
+              $product=git write-tree
+              if($LASTEXITCODE -ne 0 -or $product -ne 'cc5a476e632f236ee386c09cb8c411e6772af099'){throw 'Exact reviewed product tree mismatch'}
+            }finally{Pop-Location}
+          }finally{Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue;if(Test-Path -LiteralPath $idx){Remove-Item -LiteralPath $idx -Force}}
+          # Checkout core.autocrlf may be true; normalize only LF/CRLF for
+          # byte witness. Do not repair or rewrite the reviewed source.
+          function Verify-LfSha([string]$file,[string]$expected){
+            $raw=[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file))
+            $utf8=[Text.UTF8Encoding]::new($false,$true)
+            $decoded=$utf8.GetString($raw).Replace("`r`n","`n")
+            if($decoded.Contains("`r")){throw 'Unexpected CR'}
+            $actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($decoded))).ToLowerInvariant()
+            if($actual -ne $expected){throw 'Reviewed physical source mismatch'}
+          }
+          Verify-LfSha 'package-lock.json' '71834d14055b50107ed27cda4dc89daac153a0ccc0b36ec6b5c4682920c816af'
+          Verify-LfSha 'tests/electron-combined-race.js' '8e7050cb83e4d2c6fc8b02c931d4bbbde62087437e10b12bb7f1a36994bff0d9'
+          Verify-LfSha 'main.js' 'cd0f4ebafa36b80134489729075163d372e93ed8f8697a73c36ca3e49184a49d'
+          Verify-LfSha 'preload.js' 'fef471e300c79d714ae76fbbbb3d3b6416d4c5f3826d48841a5c0227952fc2f0'
+          Verify-LfSha 'renderer/app.js' 'ec7d9f2d323bc1580682cb9da0819d72f644f6673a6af565a41eaf35aad70597'
+          Verify-LfSha 'renderer/navigation-state.js' '8ab4a83284403909248d01897f35544494a4dee37769b72e96a79cfac00f422f'
+          foreach($file in @('main.js','preload.js','renderer/app.js','renderer/navigation-state.js')){
+            node --check $file
+            if($LASTEXITCODE -ne 0){throw 'Product syntax'}
+          }
+          node --check tests/electron-combined-race.js
+          if($LASTEXITCODE -ne 0){throw 'Fixture syntax'}
+          $pkg=Get-Content -Raw package.json|ConvertFrom-Json
+          if($pkg.devDependencies.electron -ne '45.8.2' -or $pkg.devDependencies.'electron-builder' -ne '26.18.0'){throw 'Exact toolchain mismatch'}
+          Write-Output 'RACE_QA_EXACT_PRODUCT_TREE'
+      - run: npm ci
+      - run: npm test
+      - name: Actual real Electron navigation in disposable local profile
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          TIMUR_RACE_GUARD: 'reviewed-hosted-native-race-ipc-v2'
+          TIMUR_RACE_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          & '.\node_modules\.bin\electron.cmd' 'tests/electron-combined-race.js'
+          if($LASTEXITCODE -ne 0){throw 'Exact native navigation failed; no retry'}
+      # Separate build review/authorization after native PASS. No installer,
+      # signing, artifact upload, releases, tags, external user accounts.
+      - name: Unpacked Windows dir only (separate review)
+        if: false
+        shell: pwsh
+        run: |
+          $env:CSC_IDENTITY_AUTO_DISCOVERY='false'
+          & '.\node_modules\.bin\electron-builder.cmd' --dir --win --x64 --publish never
+          if($LASTEXITCODE -ne 0){throw 'Unpacked Windows build failed'}
+          if(!(Test-Path -LiteralPath 'dist/win-unpacked/TimurBrowser.exe') -or !(Test-Path -LiteralPath 'dist/win-unpacked/resources/app.asar')){throw 'Unpacked EXE or app.asar missing'}
+          Write-Output 'UNPACKED_WINDOWS_BUILD_PRESENT'
