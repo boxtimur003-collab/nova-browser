@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   build-dir:
-    if: false
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-build-dec25' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == '5357e86f7ba84177c844baed4eb66688bf611b22'
     runs-on: windows-latest
     timeout-minutes: 18
     defaults:
