@@ -1,0 +1,261 @@
+# QA only. Real source-run Windows Electron PASS: run 51814840743,
+# job 160188035226, head a28ef5cb9060f32b46badcb20c4ef131db106680.
+# Exact tested product tree 0965044702f716a072d4f67e71df30bca3a0e4ae.
+# Prior build-only run 51816231233 stopped before builder: Electron 45.8.2
+# npm package has no postinstall and lazy-loads its official runtime.
+# This separate job verifies unpacked binary+source inclusion, NOT installed
+# migration, HTTPS, packaged runtime, release readiness or a signed artifact.
+name: TimurBrowser exact Windows unpacked build QA (isolated)
+on:
+  push:
+    branches: ['qa/timurbrowser-build-runtime-dec25']
+permissions:
+  contents: read
+jobs:
+  build-dir:
+    if: false
+    runs-on: windows-latest
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Verify exact one-shot runner and reviewed product tree
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/qa/timurbrowser-build-runtime-dec25' -or $env:GITHUB_REPOSITORY -ne 'boxtimur003-collab/nova-browser'){throw 'Exact isolated first attempt only'}
+          if((node --version) -ne 'v24.24.0'){throw 'Node pin mismatch'}
+          if((git rev-parse HEAD) -ne $env:GITHUB_SHA -or (git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Exact nonmerge activation required'}
+          $parent=git rev-parse 'HEAD^1'
+          $event=Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          if($parent -ne $event.before -or $event.after -ne $env:GITHUB_SHA -or $event.ref -ne $env:GITHUB_REF){throw 'Single-use exact parent mismatch'}
+          $workflow='.github/workflows/timurbrowser-build-dir-qa.yml'
+          $activation=@(git diff --name-only 'HEAD^1' HEAD)
+          if($activation.Count -ne 1 -or $activation[0] -ne $workflow){throw 'Activation must change only workflow'}
+          $old=(git show "HEAD^1:${workflow}") -join "`n"
+          $new=(git show "HEAD:${workflow}") -join "`n"
+          $gate="    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-build-runtime-dec25' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == '$parent'"
+          if(([regex]::Matches($old,'(?m)^    if: false$')).Count -ne 1 -or $new -cne [regex]::Replace($old,'(?m)^    if: false$',$gate)){throw 'Only exact one-line reviewed activation allowed'}
+          $index=Join-Path $env:RUNNER_TEMP ('tb-build-proof-'+[Guid]::NewGuid().ToString('N'))
+          if((Test-Path -LiteralPath $index) -or $env:GIT_INDEX_FILE){throw 'Unexpected proof index'}
+          $env:GIT_INDEX_FILE=$index
+          try{
+            git read-tree HEAD
+            if($LASTEXITCODE -ne 0){throw 'Proof index read failed'}
+            Push-Location (git rev-parse --show-toplevel)
+            try{
+              git update-index --force-remove $workflow
+              if($LASTEXITCODE -ne 0){throw 'Proof exclusion failed'}
+              $product=git write-tree
+              if($LASTEXITCODE -ne 0 -or $product -ne '0965044702f716a072d4f67e71df30bca3a0e4ae'){throw 'Exact native-tested product tree mismatch'}
+            }finally{Pop-Location}
+          }finally{Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue;if(Test-Path -LiteralPath $index){Remove-Item -LiteralPath $index -Force}}
+          # Physical source witness: only CRLF→LF for reviewed text.
+          function Verify-LfSha([string]$file,[string]$expected){
+            $raw=[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file))
+            $utf8=[Text.UTF8Encoding]::new($false,$true)
+            $decoded=$utf8.GetString($raw).Replace("`r`n","`n")
+            if($decoded.Contains("`r")){throw 'Unexpected CR'}
+            $actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($decoded))).ToLowerInvariant()
+            if($actual -ne $expected){throw 'Reviewed physical text source mismatch'}
+          }
+          function Verify-RawSha([string]$file,[string]$expected){
+            if(((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()) -ne $expected){throw 'Reviewed physical binary source mismatch'}
+          }
+          Verify-LfSha 'package.json' '42c5947f316514458e83d3b2a823318d1e0a97237c8dbe97b0e78e2431398fbe'
+          Verify-LfSha 'package-lock.json' '71834d14055b50107ed27cda4dc89daac153a0ccc0b36ec6b5c4682920c816af'
+          Verify-LfSha 'main.js' 'cd0f4ebafa36b80134489729075163d372e93ed8f8697a73c36ca3e49184a49d'
+          Verify-LfSha 'preload.js' 'fef471e300c79d714ae76fbbbb3d3b6416d4c5f3826d48841a5c0227952fc2f0'
+          Verify-LfSha 'bookmarks.js' '9fd6ff4f7617dfe1ba98d1b8b885a9a8f65c2381da8b2581ced51d273cb07309'
+          Verify-LfSha 'security.js' '3be70b42ce87ee339f49f33f041c8374d0781a9c567af59d575974d1424220ef'
+          Verify-LfSha 'state-store.js' '581047b2613492234119bc7b9be11d10845218786d5b49fff82b4fb893c06c9c'
+          Verify-LfSha 'renderer/app.js' 'b426d7eb0f732b291a63fb38050c3d1e08b7820a96611db6ad0a238170326ed4'
+          Verify-LfSha 'renderer/checkpoint.js' '48e272a22c7018fc6c969cffa8d9d9d2db9a9bdc850bd1d058db7431019b091f'
+          Verify-LfSha 'renderer/index.html' '3e79a8f0c62f87292525422a8bbe3272ac8c975ff94e745af91d0c3ea388c170'
+          Verify-LfSha 'renderer/navigation-state.js' '05f25f2f0cd1ea2933d83b0944f1ff1b22853a4db147586cfe585ac61ff7dfdd'
+          Verify-LfSha 'renderer/start.html' '01f833c49255e13e1244cf72cb5e019d8ba23fd03f0e356f9be3d1647b17dc47'
+          Verify-LfSha 'renderer/style.css' 'ab9b7a68f00a2d078c39405c9f47cd5e425cf36cad7b6ee25fb59f838b108c08'
+          Verify-LfSha 'renderer/themes.js' '15df9dba6cd284a1b38ef5cac7bfa0901c99d77584b8465953ffb4799ed102d3'
+          Verify-LfSha 'renderer/vault-fields.js' 'c5cf1903284c7354b51f9779bcacfe0963b5d017d032336227092b19f2f08b4d'
+          Verify-RawSha 'assets/icon.ico' '66659abb84aca378309de3e4185c26af3d654818ff3ecefd6b549120173f1092'
+          Verify-RawSha 'assets/icon.png' 'e51a21b22e24ab547bf4ecf53eb9d28c450891dd788dbbda4c93e0d74f2b37c2'
+          Verify-RawSha 'renderer/logo.png' 'c5d31f0ca5173aee658500e44a66ea164a6be709c90c672016ac122f95d19bee'
+          $pkg=Get-Content -Raw package.json|ConvertFrom-Json
+          $lock=Get-Content -Raw package-lock.json|ConvertFrom-Json -AsHashtable
+          if($pkg.devDependencies.electron -ne '45.8.2' -or $pkg.devDependencies.'electron-builder' -ne '26.18.0' -or $lock['packages']['node_modules/electron']['version'] -ne '45.8.2' -or $lock['packages']['node_modules/electron-builder']['version'] -ne '26.18.0' -or $lock['packages']['node_modules/@electron/asar']['version'] -ne '3.4.1'){throw 'Exact toolchain mismatch'}
+          foreach($entry in $lock['packages'].GetEnumerator()){
+            if($entry.Value['resolved']){
+              $uri=[Uri]$entry.Value['resolved']
+              if($uri.Scheme -ne 'https' -or $uri.Host -ne 'registry.npmjs.org' -or !$entry.Value['integrity']){throw 'Unexpected unlocked or nonofficial npm source'}
+            }
+          }
+          if(Test-Path -LiteralPath dist){throw 'Unexpected pre-existing build directory'}
+          if(Test-Path -LiteralPath node_modules){throw 'Unexpected pre-existing dependencies'}
+          # No credentials or alternative binary-provider overrides. Never print values.
+          foreach($name in @('CSC_LINK','WIN_CSC_LINK','CSC_KEY_PASSWORD','WIN_CSC_KEY_PASSWORD','CSC_NAME','CSC_KEYCHAIN','AZURE_TENANT_ID','AZURE_CLIENT_ID','AZURE_CLIENT_SECRET','ELECTRON_MIRROR','ELECTRON_NIGHTLY_MIRROR','ELECTRON_CUSTOM_DIR','ELECTRON_CUSTOM_FILENAME','ELECTRON_CUSTOM_VERSION','ELECTRON_BUILDER_BINARIES_MIRROR','ELECTRON_OVERRIDE_DIST_PATH','ELECTRON_SKIP_BINARY_DOWNLOAD','ELECTRON_BUILDER_UPDATE_SIGN_KEY','ELECTRON_INSTALL_PLATFORM','ELECTRON_INSTALL_ARCH','npm_config_platform','npm_config_arch','npm_config_target_platform','npm_config_target_arch','electron_config_cache','ELECTRON_CACHE','ELECTRON_BUILDER_CACHE','force_no_cache','electron_use_remote_checksums','npm_config_electron_use_remote_checksums','ELECTRON_DISABLE_CHECKSUM','npm_config_electron_mirror','npm_config_electron_nightly_mirror','npm_config_electron_custom_dir','npm_config_electron_custom_filename','npm_config_electron_custom_version','npm_package_config_electron_mirror','npm_package_config_electron_nightly_mirror','npm_package_config_electron_custom_dir','npm_package_config_electron_custom_filename','npm_package_config_electron_custom_version')){
+            if([Environment]::GetEnvironmentVariable($name)){throw 'Unexpected signing, platform, checksum, cache or binary override environment'}
+          }
+          # @electron/get also accepts camel-case and snake-case npm aliases.
+          if(@(Get-ChildItem Env: | Where-Object {$_.Name -match '^(npm_config_electron_|npm_package_config_electron_)' -and $_.Value}).Count -ne 0){throw 'Unexpected Electron npm provider override'}
+          Write-Output 'BUILD_QA_EXACT_NATIVE_TESTED_PRODUCT'
+      - name: Install exact locked public dependencies
+        env:
+          npm_config_registry: 'https://registry.npmjs.org/'
+        run: npm ci --no-audit --no-fund
+      - run: npm test
+      - name: Build unpacked Windows directory without project signing
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          $ErrorActionPreference='Stop'
+          if(Test-Path -LiteralPath dist){throw 'Unexpected output before build'}
+          # Recheck after npm/test in case any cross-step environment changed.
+          foreach($name in @('CSC_LINK','WIN_CSC_LINK','CSC_KEY_PASSWORD','WIN_CSC_KEY_PASSWORD','CSC_NAME','CSC_KEYCHAIN','AZURE_TENANT_ID','AZURE_CLIENT_ID','AZURE_CLIENT_SECRET','ELECTRON_MIRROR','ELECTRON_NIGHTLY_MIRROR','ELECTRON_CUSTOM_DIR','ELECTRON_CUSTOM_FILENAME','ELECTRON_CUSTOM_VERSION','ELECTRON_BUILDER_BINARIES_MIRROR','ELECTRON_OVERRIDE_DIST_PATH','ELECTRON_SKIP_BINARY_DOWNLOAD','ELECTRON_BUILDER_UPDATE_SIGN_KEY','ELECTRON_INSTALL_PLATFORM','ELECTRON_INSTALL_ARCH','npm_config_platform','npm_config_arch','npm_config_target_platform','npm_config_target_arch','electron_config_cache','ELECTRON_CACHE','ELECTRON_BUILDER_CACHE','force_no_cache','electron_use_remote_checksums','npm_config_electron_use_remote_checksums','ELECTRON_DISABLE_CHECKSUM','npm_config_electron_mirror','npm_config_electron_nightly_mirror','npm_config_electron_custom_dir','npm_config_electron_custom_filename','npm_config_electron_custom_version','npm_package_config_electron_mirror','npm_package_config_electron_nightly_mirror','npm_package_config_electron_custom_dir','npm_package_config_electron_custom_filename','npm_package_config_electron_custom_version')){
+            if([Environment]::GetEnvironmentVariable($name)){throw 'Unexpected signing, platform, checksum, cache or binary override environment'}
+          }
+          # @electron/get also accepts camel-case and snake-case npm aliases.
+          if(@(Get-ChildItem Env: | Where-Object {$_.Name -match '^(npm_config_electron_|npm_package_config_electron_)' -and $_.Value}).Count -ne 0){throw 'Unexpected Electron npm provider override'}
+          foreach($name in @('GH_TOKEN','GITHUB_TOKEN','ELECTRON_BUILDER_UPDATE_SIGN_KEY')){Remove-Item "Env:$name" -ErrorAction SilentlyContinue}
+          # Use only the exact installed dependency, never npx/provider fallback.
+          $preflight=@'
+          const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+          const version=n=>JSON.parse(fs.readFileSync(path.join('node_modules',n,'package.json'),'utf8')).version;
+          assert.equal(version('electron'),'45.8.2');assert.equal(version('electron-builder'),'26.18.0');assert.equal(version('app-builder-lib'),'26.18.0');assert.equal(version('@electron/asar'),'3.4.1');
+          const schema=JSON.parse(fs.readFileSync('node_modules/app-builder-lib/scheme.json','utf8'));
+          assert.equal(process.platform,'win32');assert.equal(process.arch,'x64');
+          assert.equal(version('@electron/get'),'5.1.1');assert.equal(version('@electron-internal/extract-zip'),'1.0.11');
+          assert.equal(schema.definitions.WindowsConfiguration.properties.signAndEditExecutable.type,'boolean');
+          assert(schema.properties.electronDist);
+          for(const f of ['node_modules/electron/install.js','node_modules/electron/checksums.json','node_modules/.bin/electron-builder.cmd']){const st=fs.lstatSync(f);assert(st.isFile()&&!st.isSymbolicLink());}
+          const installer=fs.readFileSync('node_modules/electron/install.js');
+          assert.equal(require('node:crypto').createHash('sha256').update(installer).digest('hex'),'3b9e0c3c9070edbdb732dc05ed23c6f1c6b7a404bd623033a2f0b71052534e93','Official tagged installer bytes mismatch');
+          const sums=JSON.parse(fs.readFileSync('node_modules/electron/checksums.json','utf8'));
+          assert.equal(sums['electron-v45.8.2-win32-x64.zip'],'995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3','Official Windows archive checksum mismatch');
+          console.log('BUILD_QA_LOCKED_TOOLS_AND_OFFICIAL_INSTALLER_PRESENT');
+          '@
+          $preflight | & node -
+          if($LASTEXITCODE -ne 0){throw 'Exact installed tools or signing-disable option missing'}
+          # Electron v45.8.2 official pinned install.js performs the lazy
+          # runtime download; npm ci alone intentionally does not. No binary
+          # execution, no provider substitution. Only materialize missing dist.
+          # Fail closed on existing/partial dist with no fresh archive proof.
+          if((Test-Path -LiteralPath 'node_modules/electron/dist') -or (Test-Path -LiteralPath 'node_modules/electron/path.txt')){throw 'Unexpected existing distribution without fresh checksum proof; no install or build'}
+          if([Environment]::GetEnvironmentVariable('electron_config_cache')){throw 'Unexpected cache override'}
+          $tmp=Get-Item -LiteralPath $env:RUNNER_TEMP
+          if(!$tmp.PSIsContainer -or ($tmp.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unsafe disposable cache parent'}
+          $cache=Join-Path $tmp.FullName ('tb-official-electron-'+[Guid]::NewGuid().ToString('N'))
+          if(Test-Path -LiteralPath $cache){throw 'Unexpected existing cache'}
+          $null=New-Item -ItemType Directory -Path $cache
+          $env:electron_config_cache=$cache # only our fresh runner-local cache, no override from environment
+          try{
+            & node 'node_modules/electron/install.js'
+            if($LASTEXITCODE -ne 0){throw 'Exact official Electron runtime materialization failed; no retry'}
+          }finally{Remove-Item Env:electron_config_cache -ErrorAction SilentlyContinue}
+          $archives=@(Get-ChildItem -LiteralPath $cache -File -Recurse -Filter 'electron-v45.8.2-win32-x64.zip')
+          if($archives.Count -ne 1 -or $archives[0].Length -ne 158598101 -or ($archives[0].Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Exact official archive missing or ambiguous'}
+          $archive=$archives[0]
+          $prefix=$cache.TrimEnd('\')+'\'
+          if(!$archive.FullName.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or ($archive.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Archive left disposable cache or unsafe directory'}
+          # Compare independent upstream release SHASUMS256.txt pin to the
+          # actual downloaded bytes (not only the embedded checksums map).
+          $actual=(Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if($actual -ne '995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3'){throw 'Official Electron archive checksum mismatch'}
+          Write-Output 'BUILD_QA_OFFICIAL_ELECTRON_ARCHIVE_SHA256 995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3'
+          $runtime=@'
+          const assert=require('node:assert/strict'),fs=require('node:fs');
+          for(const f of ['node_modules/electron/path.txt','node_modules/electron/dist/version','node_modules/electron/dist/electron.exe']){const st=fs.lstatSync(f);assert(st.isFile()&&!st.isSymbolicLink());}
+          assert.equal(fs.readFileSync('node_modules/electron/path.txt','utf8'),'electron.exe');
+          assert.equal(fs.readFileSync('node_modules/electron/dist/version','utf8').trim().replace(/^v/,''),'45.8.2');
+          const p='node_modules/electron/dist/electron.exe',size=fs.statSync(p).size;assert(size>0&&size<=600*1024*1024);
+          const fd=fs.openSync(p,'r');
+          try{
+            const mz=Buffer.alloc(64);assert.equal(fs.readSync(fd,mz,0,mz.length,0),mz.length);assert.equal(mz.readUInt16LE(0),0x5a4d);
+            const offset=mz.readUInt32LE(60);assert(offset>=64&&offset<=size-26&&offset<1024*1024);
+            const hdr=Buffer.alloc(26);assert.equal(fs.readSync(fd,hdr,0,hdr.length,offset),hdr.length);assert.equal(hdr.readUInt32LE(0),0x00004550);assert.equal(hdr.readUInt16LE(4),0x8664);assert.equal(hdr.readUInt16LE(24),0x20b);
+          }finally{fs.closeSync(fd);}
+          console.log('BUILD_QA_OFFICIAL_RUNTIME_PE_X64_PRESENT_NOT_EXECUTED');
+          '@
+          $runtime | & node -
+          if($LASTEXITCODE -ne 0){throw 'Official runtime path/version/PE proof failed'}
+          # Documented electronDist directory of exact named ZIPs reuses the
+          # verified official archive instead of a second binary download.
+          # signAndEditExecutable=false disables project resource editing and
+          # signing; QA binary may retain upstream Electron icon/metadata.
+          & '.\node_modules\.bin\electron-builder.cmd' --dir --win --x64 --publish never --config.win.signAndEditExecutable=false --config.forceCodeSigning=false "--config.electronDist=$($archive.Directory.FullName)"
+          if($LASTEXITCODE -ne 0){throw 'Unpacked Windows build failed; no retry'}
+      - name: Verify actual PE x64 and exact packaged ASAR source
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference='Stop'
+          $verify=@'
+          'use strict';
+          const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),cp=require('node:child_process');
+          const asar=require('@electron/asar');
+          const exe=path.resolve('dist/win-unpacked/TimurBrowser.exe'),archive=path.resolve('dist/win-unpacked/resources/app.asar');
+          function regular(p,max){const s=fs.lstatSync(p);assert(s.isFile()&&!s.isSymbolicLink()&&s.size>0&&s.size<=max);return s;}
+          function directory(p){const s=fs.lstatSync(p);assert(s.isDirectory()&&!s.isSymbolicLink());}
+          directory('dist');directory('dist/win-unpacked');directory('dist/win-unpacked/resources');
+          const pe=regular(exe,600*1024*1024),arc=regular(archive,128*1024*1024);
+          const fd=fs.openSync(exe,'r');
+          try{
+            const mz=Buffer.alloc(64);assert.equal(fs.readSync(fd,mz,0,mz.length,0),mz.length);assert.equal(mz.readUInt16LE(0),0x5a4d);
+            const offset=mz.readUInt32LE(60);assert(offset>=64&&offset<=pe.size-26&&offset<1024*1024);
+            const hdr=Buffer.alloc(26);assert.equal(fs.readSync(fd,hdr,0,hdr.length,offset),hdr.length);assert.equal(hdr.readUInt32LE(0),0x00004550);assert.equal(hdr.readUInt16LE(4),0x8664);assert.equal(hdr.readUInt16LE(24),0x20b);
+          }finally{fs.closeSync(fd);}
+          const expected=['assets/icon.ico','assets/icon.png','bookmarks.js','main.js','preload.js','renderer/app.js','renderer/checkpoint.js','renderer/index.html','renderer/logo.png','renderer/navigation-state.js','renderer/start.html','renderer/style.css','renderer/themes.js','renderer/vault-fields.js','security.js','state-store.js','package.json'];
+          const expectedFiles=new Set(expected),seen=new Set(),dirs=new Set(['assets','renderer']);
+          const entries=asar.listPackage(archive);
+          assert(entries.length<=128);
+          for(const entry of entries){
+            const name=entry.replaceAll('\\','/').replace(/^\//,'');
+            assert(name&&!name.startsWith('/')&&!name.includes(':')&&name.split('/').every(part=>part&&part!=='.'&&part!=='..'));
+            const info=asar.statFile(archive,name.split('/').join(path.sep),false);
+            assert(!('link' in info));
+            if('files' in info){assert(dirs.has(name));continue;}
+            assert(expectedFiles.has(name)&&!seen.has(name)&&!info.unpacked);seen.add(name);
+          }
+          assert.equal(seen.size,expectedFiles.size,'Exact expected package file count mismatch');assert([...expectedFiles].every(name=>seen.has(name)),'Expected package file missing');
+          const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
+          const textBytes=b=>{const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}),s=decoder.decode(b).replaceAll('\r\n','\n');assert(!s.includes('\r'));return Buffer.from(s,'utf8');};
+          for(const name of expected){
+            const packed=asar.extractFile(archive,name.split('/').join(path.sep),false);
+            if(name==='package.json'){
+              const pkg=JSON.parse(packed.toString('utf8'));assert.equal(pkg.name,'nova-browser');assert.equal(pkg.version,'0.1.0');assert.equal(pkg.main,'main.js');assert.equal(pkg.license,'MIT');continue;
+            }
+            const physical=fs.readFileSync(name);
+            const reviewed=cp.execFileSync('git',['show','HEAD:desktop/'+name],{maxBuffer:20*1024*1024});
+            const normalize=/\.(?:png|ico)$/.test(name)?x=>x:textBytes;
+            assert.equal(sha(normalize(physical)),sha(normalize(reviewed)));
+            assert(packed.equals(physical));
+            console.log('BUILD_QA_PACKED_SHA256 '+name+' '+sha(packed));
+          }
+          assert(!fs.existsSync('dist/win-unpacked/resources/app-update.yml'));
+          assert(!fs.existsSync('dist/win-unpacked/resources/app.asar.unpacked'));
+          for(const e of fs.readdirSync('dist',{withFileTypes:true})){
+            if(e.isDirectory())assert.equal(e.name,'win-unpacked');
+            else assert(['builder-debug.yml','builder-effective-config.yaml','builder-effective-config.yml'].includes(e.name));
+          }
+          const hashFile=async file=>{const h=crypto.createHash('sha256');for await(const chunk of fs.createReadStream(file))h.update(chunk);return h.digest('hex');};
+          (async()=>{
+            console.log('BUILD_QA_PACKED_FILES '+seen.size);
+            console.log('BUILD_QA_PE_X64_BYTES '+pe.size);
+            console.log('BUILD_QA_PE_SHA256 '+await hashFile(exe));
+            console.log('BUILD_QA_ASAR_BYTES '+arc.size);
+            console.log('BUILD_QA_ASAR_SHA256 '+await hashFile(archive));
+            console.log('BUILD_QA_NO_PROJECT_SIGNING_DIR_SOURCE_INCLUSION_PASS');
+          })().catch(()=>{console.error('BUILD_QA_HASH_FAILED');process.exitCode=1;});
+          '@
+          $verify | & node -
+          if($LASTEXITCODE -ne 0){throw 'Unpacked PE/ASAR proof failed; no retry'}
+      # No artifact upload: the disposable runner output is ephemeral.
