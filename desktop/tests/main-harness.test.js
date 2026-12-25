@@ -469,3 +469,18 @@ test('guest Ctrl+D only emits bookmark action for visible focused active committ
  ev=denyEvent();a.emit('before-input-event',ev,key);assert.equal(ev.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],'bookmark');
  h.call('guest:active',c.id,false,0);bookmarkCommit(c,'https://private.test/');ev=denyEvent();c.emit('before-input-event',ev,key);assert.equal(ev.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],'bookmark-unavailable');assert.equal(h.native.bookmarkWrites.length,0);
 });
+
+test('error Back IPC requires trusted active owned idle guest and exact current/back native history entries',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');const a=h.attach('persist:nova-main').wc,b=h.attach('persist:nova-main').wc;
+ const failed='https://failed.test/',target='https://prior.test/';let calls=0,index=1,actualTarget=target,currentEntry=failed;
+ a.url=failed;a.navigationHistory={getActiveIndex:()=>index,canGoBack:()=>true,getEntryAtIndex:i=>({url:i===index?currentEntry:actualTarget}),goBack:()=>{calls++;}};
+ assert.throws(()=>h.handlers.get('guest:recover-back')({sender:a,senderFrame:a.mainFrame},a.id,failed,target),/Непроверенный/);
+ assert.equal(h.call('guest:recover-back',a.id,failed,target),false);assert(h.call('guest:active',a.id,false,1));
+ assert.equal(h.call('guest:recover-back',b.id,failed,target),false);
+ a.loadingMain=true;assert.equal(h.call('guest:recover-back',a.id,failed,target),false);a.loadingMain=false;
+ h.win.visible=false;assert.equal(h.call('guest:recover-back',a.id,failed,target),false);h.win.visible=true;
+ actualTarget='https://different.test/';assert.equal(h.call('guest:recover-back',a.id,failed,target),false);actualTarget=target;
+ currentEntry='https://different.test/';assert.equal(h.call('guest:recover-back',a.id,failed,target),false);currentEntry=failed;
+ assert.equal(h.call('guest:recover-back',a.id,failed,'about:blank'),false);assert.equal(calls,0);
+ assert.equal(h.call('guest:recover-back',a.id,failed,target),true);assert.equal(calls,1);
+});
