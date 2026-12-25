@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-visual-vault:
-    if: false # Local rapid-navigation diagnostic only; no native retry without separate review and authorization.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-visual-vault-native-dec24' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == 'b428e491d982ee661a40b66cba2835c6cc609abf'
     runs-on: windows-latest
     timeout-minutes: 22
     defaults:
@@ -21,18 +21,39 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
-      - name: Verify exact disabled fixture parent, combined product and five QA additions
+      - name: Verify exact reviewed rapid diagnostic parent and combined product tree
         shell: pwsh
         run: |
           if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/qa/timurbrowser-visual-vault-native-dec24' -or $env:GITHUB_REPOSITORY -ne 'boxtimur003-collab/nova-browser'){throw 'Disposable exact Windows first attempt only'}
-          if((git rev-parse 'HEAD^1') -ne '7a7cf8752e4f72c63f9235fe9558c9fc5d45ca73' -or (git rev-parse 'HEAD^1^{tree}') -ne 'f844d06a3e9add02e5e316adc9483170394c76b7'){throw 'Exact reviewed QA fixture mismatch'}
-          if((git rev-parse 'HEAD~2') -ne '17650d3536b9af1b611edcc46449262ad9175da0' -or (git rev-parse 'HEAD~2^{tree}') -ne '66feaaeb4a460167e5819cb0c16b13de0d48da8c'){throw 'Exact combined source mismatch'}
+          if((git rev-parse 'HEAD^1') -ne '9cbde749f8363811c0456a9bf0318582f4affbdc' -or (git rev-parse 'HEAD^1^{tree}') -ne '98dae763c444c593cc99cdf3291115acc24c8f16'){throw 'Exact reviewed rapid diagnostic parent mismatch'}
+          if((git rev-parse 'HEAD~2') -ne 'b428e491d982ee661a40b66cba2835c6cc609abf' -or (git rev-parse 'HEAD~2^{tree}') -ne 'a09c54c775bb55e9b2f6cfd05b0d85b5d6bc128f'){throw 'Prior exact QA lineage mismatch'}
           if((git rev-list --parents -n 1 HEAD).Split(' ').Count -ne 2){throw 'Unexpected merge'}
-          $actual=@(git diff --name-only 'HEAD~2' HEAD | Sort-Object)
-          $allowed=@(@('.github/workflows/timurbrowser-visual-vault-native.yml','desktop/tests/electron-phase-a.js','desktop/tests/electron-product-zoom.js','desktop/tests/electron-product-themes.js','desktop/tests/electron-vault-manual.js') | Sort-Object)
-          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          $diagnostic=@(git diff --name-only 'HEAD~2' 'HEAD^1' | Sort-Object)
+          $allowed=@(@('.github/workflows/timurbrowser-visual-vault-native.yml','desktop/tests/electron-phase-a.js') | Sort-Object)
+          if((Compare-Object $diagnostic $allowed) -or $diagnostic.Count -ne $allowed.Count){throw 'Unexpected diagnostic diff'}
           $activation=@(git diff --name-only 'HEAD^1' HEAD)
           if($activation.Count -ne 1 -or $activation[0] -ne '.github/workflows/timurbrowser-visual-vault-native.yml'){throw 'Activation must change workflow only'}
+          $actual=@(git diff --name-only 'HEAD~2' HEAD | Sort-Object)
+          if((Compare-Object $actual $allowed) -or $actual.Count -ne $allowed.Count){throw 'Unexpected QA branch diff'}
+          # Verify exact unchanged product tree using a separate disposable index.
+          $index=Join-Path $env:RUNNER_TEMP ('tb-rapid-proof-'+[Guid]::NewGuid().ToString('N'))
+          if((Test-Path -LiteralPath $index) -or $env:GIT_INDEX_FILE){throw 'Unexpected proof index'}
+          $env:GIT_INDEX_FILE=$index
+          try {
+            git read-tree HEAD
+            if($LASTEXITCODE -ne 0){throw 'Proof index read failed'}
+            Push-Location (git rev-parse --show-toplevel)
+            try {
+              git update-index --force-remove .github/workflows/timurbrowser-visual-vault-native.yml desktop/tests/electron-phase-a.js desktop/tests/electron-product-themes.js desktop/tests/electron-product-zoom.js desktop/tests/electron-vault-manual.js
+              if($LASTEXITCODE -ne 0){throw 'Proof index exclusion failed'}
+              $product=(git write-tree)
+              if($LASTEXITCODE -ne 0 -or $product -ne '66feaaeb4a460167e5819cb0c16b13de0d48da8c'){throw 'Exact combined product tree mismatch'}
+            } finally { Pop-Location }
+          } finally {
+            Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
+            if(Test-Path -LiteralPath $index){Remove-Item -LiteralPath $index -Force}
+          }
+          Write-Output 'RAPID_DIAGNOSTIC_EXACT_PRODUCT_TREE'
           foreach($file in @('tests/electron-phase-a.js','tests/electron-product-zoom.js','tests/electron-product-themes.js','tests/electron-vault-manual.js')){node --check $file;if($LASTEXITCODE -ne 0){throw 'Native fixture syntax'}}
       - run: npm ci
       - run: npm test
