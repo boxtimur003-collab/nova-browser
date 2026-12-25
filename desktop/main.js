@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { palettes: THEMES, has: hasTheme } = require('./renderer/themes');
 const VaultFields = require('./renderer/vault-fields');
+const { BookmarkRepository, canonicalBookmarkUrl, titleFromPage } = require('./bookmarks');
 const { ProfileStore, selectLegacyRoot, verifyLegacyRoot } = require('./state-store');
 const { pathToFileURL } = require('url');
 const { webUrl, exactLocalPage, partitionMode, trustedChrome, sameHost, permissionOrigin, safeDownloadName, stripLegacyFingerprint } = require('./security');
@@ -41,6 +42,7 @@ const send = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send
 let data = { history: [], envs: [], envSeq: 0, pin: null, vault: { salt: null, items: [] } };
 let storageReadOnly = false;
 const store = new ProfileStore(profile.root,profile.rootId);
+const bookmarks=BookmarkRepository.forProfile(profile);
 function load() {
   let loaded;
   try { loaded = store.read(); }
@@ -118,6 +120,55 @@ function nativeZoom(wc,action){
   }catch{return null;}
 }
 
+
+// Only NORMAL guests acquire bookmark navigation state. No private/Ultra URL
+// is collected by this feature. A one-use confirmation is bound to the exact
+// native committed document, current active chrome selection and window focus.
+const bookmarkNav=new WeakMap();
+let bookmarkActivation=0,pendingBookmark=null;
+function invalidateBookmarkActivation(){bookmarkActivation++;pendingBookmark=null;}
+function invalidateBookmarkGuest(wc){if(pendingBookmark?.wc===wc)pendingBookmark=null;}
+function beginBookmarkNav(wc,url,sameDocument=false){
+  const n=bookmarkNav.get(wc);if(!n)return;
+  invalidateBookmarkGuest(wc);n.epoch++;n.pending=true;n.initial=false;n.expected=canonicalBookmarkUrl(url);
+  if(!sameDocument)n.committed=null;
+}
+function redirectBookmarkNav(wc,url){
+  const n=bookmarkNav.get(wc);if(n?.pending){n.expected=canonicalBookmarkUrl(url);n.initial=false;}
+}
+function commitBookmarkNav(wc,url,httpCode,inPage=false){
+  const n=bookmarkNav.get(wc);if(!n)return;
+  const canonical=canonicalBookmarkUrl(url);
+  if(!canonical){n.pending=false;n.initial=false;n.committed=null;n.expected=null;return;}
+  if(n.pending&&!n.initial&&n.expected!==canonical)return;
+  if(inPage){
+    if(!n.committed||new URL(n.committed).origin!==new URL(canonical).origin)return;
+  }else if(!n.pending||!Number.isInteger(httpCode)||httpCode<100||httpCode>599){
+    n.pending=false;n.initial=false;n.committed=null;n.expected=null;return;
+  }
+  try{if(canonicalBookmarkUrl(wc.getURL())!==canonical)return;}catch{return;}
+  invalidateBookmarkGuest(wc);n.epoch++;n.pending=false;n.initial=false;n.expected=null;n.committed=canonical;
+}
+function failBookmarkNav(wc,url){
+  const n=bookmarkNav.get(wc);if(!n||!n.pending)return;
+  const canonical=canonicalBookmarkUrl(url);
+  if(n.expected&&canonical!==n.expected)return; // unrelated late failure
+  invalidateBookmarkGuest(wc);n.epoch++;n.pending=false;n.initial=false;n.expected=null;n.committed=null;
+}
+function currentNormalBookmarkGuest(id,epoch,activation=null){
+  const wc=ownedGuest(id);
+  if(!wc||wc!==activeFindGuest||guestModes.get(wc)!=='normal'||epoch!==activeFindEpoch||
+    !win?.isFocused()||!win.isVisible()||(activation!==null&&activation!==bookmarkActivation))return null;
+  return wc;
+}
+function committedBookmark(wc){
+  const n=bookmarkNav.get(wc);
+  if(!n||n.pending||!n.committed)return null;
+  try{
+    if(wc.isLoadingMainFrame()||canonicalBookmarkUrl(wc.getURL())!==n.committed)return null;
+    return {url:n.committed,epoch:n.epoch,title:titleFromPage(wc.getTitle(),n.committed)};
+  }catch{return null;}
+}
 
 const permissionGrants = new WeakMap();
 let permissionPending = false;
@@ -241,9 +292,9 @@ function createWindow() {
     }
   });
   win.setMenuBarVisibility(false);
-  win.on('blur',()=>{unlockedUntil=0;});
-  win.on('hide',()=>{unlockedUntil=0;});
-  win.on('minimize',()=>{unlockedUntil=0;closeGuestFind(activeFindGuest);});
+  win.on('blur',()=>{unlockedUntil=0;invalidateBookmarkActivation();});
+  win.on('hide',()=>{unlockedUntil=0;invalidateBookmarkActivation();});
+  win.on('minimize',()=>{unlockedUntil=0;closeGuestFind(activeFindGuest);invalidateBookmarkActivation();});
   win.once('ready-to-show', () => win.show());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
@@ -278,6 +329,7 @@ function createWindow() {
     const entry=[...prepared.entries()].find(([partition])=>session.fromPartition(partition)===ses);
     if(!entry||retiring.has(entry[0])){wc.close();return;}
     guestModes.set(wc,entry[1]);guestOwners.set(wc,win.webContents);
+    if(entry[1]==='normal')bookmarkNav.set(wc,{epoch:0,pending:true,initial:true,expected:null,committed:null});
   });
 }
 
@@ -289,8 +341,14 @@ app.on('web-contents-created', (_e, wc) => {
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   wc.on('did-start-navigation', (event, _url, isInPlace, isMainFrame) => {
     if((event.isMainFrame??isMainFrame)!==false){closeGuestFind(wc);if(!(event.isSameDocument??isInPlace))permissionGrants.delete(wc);}
+    if((event.isMainFrame??isMainFrame)===true)beginBookmarkNav(wc,event.url??_url,event.isSameDocument??isInPlace);
   });
-  wc.on('destroyed', () => {closeGuestFind(wc);if(activeFindGuest===wc){activeFindGuest=null;activeFindGuestId=null;activeFindEpoch=0;findPanelActive=false;}permissionGrants.delete(wc);guestModes.delete(wc);guestOwners.delete(wc);});
+  wc.on('did-redirect-navigation',(event,url,_inPlace,isMainFrame)=>{if((event.isMainFrame??isMainFrame)===true)redirectBookmarkNav(wc,event.url??url);});
+  wc.on('did-navigate',(_event,url,httpCode)=>commitBookmarkNav(wc,url,httpCode));
+  wc.on('did-navigate-in-page',(_event,url,isMainFrame)=>{if(isMainFrame===true)commitBookmarkNav(wc,url,null,true);});
+  wc.on('did-fail-load',(_event,_code,_description,url,isMainFrame)=>{if(isMainFrame===true)failBookmarkNav(wc,url);});
+  wc.on('render-process-gone',()=>{const n=bookmarkNav.get(wc);if(n){invalidateBookmarkGuest(wc);n.epoch++;n.pending=false;n.initial=false;n.expected=null;n.committed=null;}});
+  wc.on('destroyed', () => {invalidateBookmarkGuest(wc);bookmarkNav.delete(wc);closeGuestFind(wc);if(activeFindGuest===wc){activeFindGuest=null;activeFindGuestId=null;activeFindEpoch=0;findPanelActive=false;invalidateBookmarkActivation();}permissionGrants.delete(wc);guestModes.delete(wc);guestOwners.delete(wc);});
   wc.on('found-in-page',(_event,result)=>{
     const state=findStates.get(wc);
     if(wc!==activeFindGuest||!findPanelActive||!state||!result?.finalUpdate||result.requestId!==state.requestId||!Number.isSafeInteger(result.matches)||result.matches<0)return;
@@ -311,6 +369,11 @@ app.on('web-contents-created', (_e, wc) => {
     else if((input.control||input.meta)&&!input.alt&&['+','='].includes(key))command='zoomin';
     else if((input.control||input.meta)&&!input.alt&&!input.shift&&key==='-')command='zoomout';
     else if((input.control||input.meta)&&!input.alt&&!input.shift&&key==='0')command='zoomreset';
+    else if(key==='d'&&(input.control||input.meta)&&!input.alt&&!input.shift){
+      // A stale active selection is not sufficient to intercept guest input.
+      if(ownedGuest(wc.id)!==wc||!wc.isFocused())return;
+      command=guestModes.get(wc)==='normal'&&committedBookmark(wc)?'bookmark':'bookmark-unavailable';
+    }
     else if(key==='f'&&(input.control||input.meta)&&!input.alt&&!input.shift)command='find';
     else if(findPanelActive&&!input.control&&!input.meta&&!input.alt&&key==='f3')command=input.shift?'findprev':'findnext';
     else if(findPanelActive&&key==='escape'&&!input.control&&!input.meta&&!input.alt)command='findclose';
@@ -356,6 +419,7 @@ function buildMenu() {
       { label: 'Следующая вкладка', accelerator: 'Ctrl+Tab', click: c('next') },
       { label: 'Предыдущая вкладка', accelerator: 'Ctrl+Shift+Tab', click: c('prev') },
       { label: 'Адресная строка', accelerator: 'CmdOrCtrl+L', click: c('addr') },
+      { label: 'Добавить обычную закладку', accelerator: 'CmdOrCtrl+D', click: c('bookmark') },
       { label: 'Найти на странице', accelerator: 'CmdOrCtrl+F', click: c('find') },
       { label: 'Следующее совпадение', accelerator: 'F3', click: c('findnext') },
       { label: 'Предыдущее совпадение', accelerator: 'Shift+F3', click: c('findprev') },
@@ -394,11 +458,46 @@ chromeHandle('app:info', () => ({ startUrl: START_URL, version: app.getVersion()
 chromeHandle('guest:active',(_e,id,open,epoch)=>{
   if(typeof open!=='boolean'||(id===null&&open)||!Number.isSafeInteger(epoch)||epoch<0||open&&epoch===0)return false;
   const wc=ownedGuest(id);if(id!==null&&!wc)return false;
+  if(wc!==activeFindGuest||epoch!==activeFindEpoch)invalidateBookmarkActivation();
   if(wc!==activeFindGuest||open!==true||epoch!==activeFindEpoch)stopGuestFind(activeFindGuest);
   activeFindGuest=wc;activeFindGuestId=wc?id:null;activeFindEpoch=epoch;findPanelActive=!!wc&&open===true;
   return id===null?open===false:!!wc&&typeof open==='boolean';
 });
 chromeHandle('guest:zoom',(_e,id,action)=>nativeZoom(ownedGuest(id),action));
+chromeHandle('bookmark:prepare',(_e,id,epoch)=>{
+  pendingBookmark=null;
+  const wc=currentNormalBookmarkGuest(id,epoch),committed=wc?committedBookmark(wc):null;
+  if(!committed)return {ok:false,reason:'unavailable'};
+  if(bookmarks.readOnly)return {ok:false,reason:'storage'};
+  const token=crypto.randomBytes(16).toString('hex');
+  pendingBookmark={token,wc,epoch,activation:bookmarkActivation,navEpoch:committed.epoch,url:committed.url,expires:Date.now()+30000};
+  return {ok:true,token,url:committed.url,title:committed.title};
+});
+chromeHandle('bookmark:cancel',(_e,token)=>{
+  if(pendingBookmark?.token===token)pendingBookmark=null;
+  return true;
+});
+chromeHandle('bookmark:add',(_e,token,title,confirmed)=>{
+  const p=pendingBookmark;if(!p||typeof token!=='string'||p.token!==token)return {ok:false,reason:'stale'};
+  pendingBookmark=null; // one use even on failure
+  if(confirmed!==true||Date.now()>=p.expires||p.wc.isDestroyed())return {ok:false,reason:'stale'};
+  const wc=currentNormalBookmarkGuest(p.wc.id,p.epoch,p.activation),c=wc?committedBookmark(wc):null;
+  if(wc!==p.wc||!c||c.epoch!==p.navEpoch||c.url!==p.url)return {ok:false,reason:'stale'};
+  return bookmarks.add(p.url,title);
+});
+chromeHandle('bookmark:list',(_e,id,epoch,q)=>{
+  if(!currentNormalBookmarkGuest(id,epoch))return {ok:false,reason:'unavailable'};
+  const result=bookmarks.list(q);return result.ok?{...result,activation:bookmarkActivation}:result;
+});
+chromeHandle('bookmark:edit',(_e,id,epoch,activation,entryId,revision,title,confirmed)=>{
+  if(confirmed!==true||!Number.isSafeInteger(activation)||!currentNormalBookmarkGuest(id,epoch,activation))return {ok:false,reason:'stale'};
+  return bookmarks.edit(entryId,revision,title);
+});
+chromeHandle('bookmark:remove',(_e,id,epoch,activation,entryId,revision,confirmed)=>{
+  if(confirmed!==true||!Number.isSafeInteger(activation)||!currentNormalBookmarkGuest(id,epoch,activation))return {ok:false,reason:'stale'};
+  return bookmarks.remove(entryId,revision);
+});
+
 chromeHandle('guest:stop-find',(_e,id,epoch)=>{
   const wc=ownedGuest(id);if(!wc||!Number.isSafeInteger(epoch)||epoch<1)return false;
   const state=findStates.get(wc);if(state&&state.epoch!==epoch)return false;
@@ -599,7 +698,7 @@ app.on('certificate-error', (event, _wc, _url, _error, _cert, callback) => { eve
 app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
 app.whenReady().then(() => {
   try{verifyLegacyRoot(profile);}catch{profileStartupBlocked();return;}
-  load(); buildMenu(); createWindow();
+  load(); bookmarks.load(); buildMenu(); createWindow();
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

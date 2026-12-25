@@ -173,3 +173,12 @@ label.chk{display:flex;gap:10px;align-items:flex-start;margin:14px 0;color:var(-
 .shortcut-row dd{margin:0;min-width:0;text-align:right}
 .shortcut-row kbd{font:inherit;font-weight:600;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:5px;padding:3px 5px;display:inline-block;max-width:100%;overflow-wrap:anywhere}
 @media(max-width:385px){.shortcut-row{grid-template-columns:minmax(0,1fr);gap:5px}.shortcut-row dd{text-align:left}}
+
+/* Ordinary bookmarks: sibling controls, keyboard-operable local list. */
+#bookmark-add{margin-bottom:10px}
+.bookmark-search{margin-bottom:6px}
+.bookmark-row{padding:7px;gap:6px}
+.bookmark-open{min-width:0;flex:1;display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-align:left;background:none;border:0;border-radius:6px;padding:5px 4px;color:var(--txt)}
+.bookmark-open:hover,.bookmark-open:focus-visible{background:var(--hover)}
+.bookmark-open .t1,.bookmark-open .t2{display:block;max-width:100%;margin:0}
+.bookmark-row .actions{flex:none;gap:2px}

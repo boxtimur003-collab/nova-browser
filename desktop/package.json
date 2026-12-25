@@ -26,7 +26,8 @@
       "renderer/**",
       "assets/**",
       "security.js",
-      "state-store.js"
+      "state-store.js",
+      "bookmarks.js"
     ],
     "win": {
       "target": [

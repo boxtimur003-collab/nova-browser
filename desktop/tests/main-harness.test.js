@@ -17,7 +17,7 @@ function harness(fixture,config={}){
  Object.assign(app,{requestSingleInstanceLock:()=>{startup.locks++;return !config.secondInstance;},setAppUserModelId(){},setName(){},setPath(k,v){startup.paths.push([k,v]);},whenReady:()=>({then(fn){startup.ready++;fn();}}),getVersion:()=> 'qa',getPath:()=>appPath,quit(){},exit(code){startup.exits.push(code);}});
  class WC extends EventEmitter{
   constructor(s=null,type='webview'){super();this.id=++wcSeq;this.finds=[];this.stops=[];this.sent=[];this.zoomMode='default';this.zoomFactor=1;this.zoomChanges=[];this.loadingMain=false;this.session=s;this.type=type;this.url='https://a.test/p';this.mainFrame={url:this.url};this.focus=true;this.destroyed=false;}
-  setWindowOpenHandler(h){this.popup=h;} setWebRTCIPHandlingPolicy(v){this.webrtc=v;} getType(){return this.type;} getURL(){return this.url;}
+  setWindowOpenHandler(h){this.popup=h;} setWebRTCIPHandlingPolicy(v){this.webrtc=v;} getType(){return this.type;} getURL(){return this.url;}getTitle(){return this.title||'Synthetic page';}
   isDestroyed(){return this.destroyed;} isFocused(){return this.focus;} close(){this.destroyed=true;}
   send(...args){this.sent.push(args);}
   findInPage(query,opts){const id=Object.hasOwn(this,'overrideFindId')?this.overrideFindId:this.finds.length;this.finds.push({query,opts,id});return id;}
@@ -38,14 +38,16 @@ function harness(fixture,config={}){
   setDevicePermissionHandler(h){this.device=h;}setDisplayMediaRequestHandler(h){this.capture=h;}
   async clearStorageData(){} async clearCache(){} async clearHostResolverCache(){} async clearAuthCache(){}
  }
- const native={answer:1,save:null,prompts:[],downloads:[],encryption:false,failWrite:false,failExpected:false,failEncrypt:false,failDecrypt:false,ciphers:new Map(),encryptCount:0};
+ const native={answer:1,save:null,prompts:[],downloads:[],encryption:false,failWrite:false,failExpected:false,failEncrypt:false,failDecrypt:false,ciphers:new Map(),encryptCount:0,failBookmarkWrite:false,bookmarkWrites:[],now:Date.now()};
  const electron={app,BrowserWindow:BW,ipcMain:{handle:(c,h)=>handlers.set(c,h)},session:{fromPartition:p=>{if(!parts.has(p))parts.set(p,new Session());return parts.get(p);}},
   safeStorage:{isEncryptionAvailable:()=>native.encryption,getSelectedStorageBackend:()=> 'basic_text',encryptString:value=>{if(native.failEncrypt)throw Error('synthetic encryption failure');const token='opaque-test-cipher-'+(++native.encryptCount);native.ciphers.set(token,value);return Buffer.from(token);},decryptString:buffer=>{if(native.failDecrypt)throw Error('synthetic decryption failure');return native.ciphers.get(buffer.toString())??'synthetic-only';}},dialog:{showErrorBox:(title,message)=>startup.errors.push({title,message}),showMessageBox:async(_w,d)=>{native.prompts.push(d.message);if(native.gate)await native.gate;return {response:native.answer};},showSaveDialogSync:(_w,o)=>{native.downloads.push(o);return native.save;}},
   Menu:{setApplicationMenu(){},buildFromTemplate:()=>({popup(){}})},clipboard:{},webContents:{getAllWebContents:()=>guests,fromId:id=>guests.find(x=>x.id===id)}};
  const writes=[];const fakeFs={existsSync(){return false;},mkdirSync(){}};
  class FakeStore{read(){return fixture===undefined?undefined:JSON.parse(fixture);}checkExpected(){if(native.failExpected)throw Error('fixture changed');}write(v){if(native.failWrite)throw Error('fixture write failed');writes.push(JSON.stringify(v));}}
- const req=id=>id==='electron'?electron:id==='fs'?fakeFs:id==='./state-store'?{ProfileStore:FakeStore,selectLegacyRoot:()=>{if(config.badRoot)throw Error('fixture redirect');return {root:appPath,rootId:{}};},verifyLegacyRoot:()=>{startup.checks++;if(config.failCheck===startup.checks)throw Error('fixture changed');return true;}}:id==='./security'?require('../security'):id==='./renderer/themes'?require('../renderer/themes'):id==='./renderer/vault-fields'?require('../renderer/vault-fields'):require(id);
- vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,'../main.js'),'utf8'),{require:req,__dirname:path.resolve(__dirname,'..'),console,Buffer,URL,setTimeout,clearTimeout,process:{platform:'win32'}},{filename:'main.js'});
+ const realBookmarks=require('../bookmarks');
+ const bookmarkStore={read:()=>config.bookmarks===undefined?undefined:JSON.parse(config.bookmarks),write:value=>{if(native.failBookmarkWrite)throw Error('fixture bookmark write failed');native.bookmarkWrites.push(JSON.stringify(value));}};
+ const req=id=>id==='./bookmarks'?{...realBookmarks,BookmarkRepository:{forProfile:()=>new realBookmarks.BookmarkRepository(bookmarkStore)}}:id==='electron'?electron:id==='fs'?fakeFs:id==='./state-store'?{ProfileStore:FakeStore,selectLegacyRoot:()=>{if(config.badRoot)throw Error('fixture redirect');return {root:appPath,rootId:{}};},verifyLegacyRoot:()=>{startup.checks++;if(config.failCheck===startup.checks)throw Error('fixture changed');return true;}}:id==='./security'?require('../security'):id==='./renderer/themes'?require('../renderer/themes'):id==='./renderer/vault-fields'?require('../renderer/vault-fields'):require(id);
+ vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,'../main.js'),'utf8'),{require:req,__dirname:path.resolve(__dirname,'..'),console,Buffer,URL,Date:config.clock?class extends Date{static now(){return native.now;}}:Date,setTimeout,clearTimeout,process:{platform:'win32'}},{filename:'main.js'});
  if(!windows.length)return {app,handlers,windows,startup,writes};
  const chrome=windows[0].webContents,evt={sender:chrome,senderFrame:chrome.mainFrame};
  function call(name,...args){return handlers.get(name)(evt,...args);}
@@ -383,4 +385,87 @@ test('guest address and tab accelerators route only actual focused active owned 
  assert.equal(emit(a,{type:'keyDown',key:'Tab',control:true,shift:true}),true);assert.deepEqual(h.chrome.sent.at(-1),['cmd','prev']);
  assert.equal(h.call('guest:active',b.id,false,2),true);assert.equal(emit(a,key),false);
  assert.equal(h.writes.length,0); // only routes chrome command; no guest/network/persist operation.
+});
+
+function bookmarkCommit(wc,url,code=200){
+ wc.emit('did-start-navigation',{url,isMainFrame:true,isSameDocument:false});wc.url=url;wc.loadingMain=false;
+ wc.emit('did-navigate',{},url,code);
+}
+test('ordinary bookmark uses native confirmed commit and one-use active/focus capability, no private or guest capture',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');h.call('session:prepare','nova-incog-123456abcdef','incognito');
+ const env=h.call('env:create'),part='persist:ultra-'+env.id;h.call('session:prepare',part,'ultra');
+ const a=h.attach('persist:nova-main').wc,b=h.attach('persist:nova-main').wc,c=h.attach('nova-incog-123456abcdef').wc,d=h.attach(part).wc;
+ assert.throws(()=>h.handlers.get('bookmark:prepare')({sender:c,senderFrame:c.mainFrame},c.id,0),/Непроверенный/);
+ assert.equal(h.call('guest:active',a.id,false,0),true);
+ assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable'); // no native commit
+ bookmarkCommit(a,'https://a.test/path?x=1',-1);assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable');
+ bookmarkCommit(a,'https://a.test/path?x=1');a.title='Example\u202e title';
+ assert.equal(h.call('bookmark:prepare',a.id,1).reason,'unavailable');
+ assert.equal(h.call('bookmark:prepare',b.id,0).reason,'unavailable');
+ a.loadingMain=true;assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable');a.loadingMain=false;
+ h.win.focus=false;assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable');h.win.focus=true;
+ a.url='https://other.test/';assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable');a.url='https://a.test/path?x=1';
+ let p=h.call('bookmark:prepare',a.id,0);assert.equal(p.ok,true);assert.equal(p.url,'https://a.test/path?x=1');assert.equal(p.title,'Example  title');
+ assert.equal(h.call('bookmark:add',p.token,'Saved',false).reason,'stale');assert.equal(h.call('bookmark:add',p.token,'Saved',true).reason,'stale');
+ p=h.call('bookmark:prepare',a.id,0);bookmarkCommit(a,'https://a.test/path?x=1');assert.equal(h.call('bookmark:add',p.token,'Saved',true).reason,'stale');
+ p=h.call('bookmark:prepare',a.id,0);h.call('guest:active',b.id,false,0);h.call('guest:active',a.id,false,0);assert.equal(h.call('bookmark:add',p.token,'Saved',true).reason,'stale');
+ p=h.call('bookmark:prepare',a.id,0);h.win.emit('blur');assert.equal(h.call('bookmark:add',p.token,'Saved',true).reason,'stale');
+ p=h.call('bookmark:prepare',a.id,0);h.call('bookmark:cancel',p.token);assert.equal(h.call('bookmark:add',p.token,'Saved',true).reason,'stale');
+ for(const privateGuest of [c,d]){
+  h.call('guest:active',privateGuest.id,false,0);bookmarkCommit(privateGuest,'https://private-secret.test/');
+  assert.equal(h.call('bookmark:prepare',privateGuest.id,0).reason,'unavailable');assert.equal(h.call('bookmark:list',privateGuest.id,0,'').reason,'unavailable');
+ }
+ assert.equal(h.native.bookmarkWrites.length,0);
+ h.call('guest:active',a.id,false,0);p=h.call('bookmark:prepare',a.id,0);
+ assert.equal(h.call('bookmark:add',p.token,'Saved',true).ok,true);assert.equal(h.call('bookmark:add',p.token,'Again',true).reason,'stale');
+ const saved=JSON.parse(h.native.bookmarkWrites[0]);assert.equal(saved.items[0].url,'https://a.test/path?x=1');assert.ok(!h.native.bookmarkWrites[0].includes('private-secret'));
+ assert.equal(h.writes.length,1); // only explicit Ultra creation touched old metadata
+});
+test('bookmark list/edit/delete are ordinary-only, revision and activation bound and explicit confirmation',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');const a=h.attach('persist:nova-main').wc,b=h.attach('persist:nova-main').wc;
+ h.call('guest:active',a.id,false,0);bookmarkCommit(a,'https://fixture.test/page');
+ let p=h.call('bookmark:prepare',a.id,0);assert.equal(h.call('bookmark:add',p.token,'Original',true).ok,true);
+ p=h.call('bookmark:prepare',a.id,0);assert.equal(h.call('bookmark:add',p.token,'Duplicate',true).reason,'duplicate');
+ const list=h.call('bookmark:list',a.id,0,'fixture');assert.equal(list.items.length,1);const item=list.items[0];
+ assert.equal(h.call('bookmark:list',a.id,0,'x'.repeat(257)).reason,'invalid');
+ assert.equal(h.call('bookmark:edit',a.id,0,list.activation,item.id,list.revision,'New',false).reason,'stale');
+ h.call('guest:active',b.id,false,0);h.call('guest:active',a.id,false,0);
+ assert.equal(h.call('bookmark:edit',a.id,0,list.activation,item.id,list.revision,'New',true).reason,'stale');
+ const next=h.call('bookmark:list',a.id,0,'');assert.equal(h.call('bookmark:edit',a.id,0,next.activation,item.id,next.revision,'New',true).ok,true);
+ assert.equal(h.call('bookmark:remove',a.id,0,next.activation,item.id,next.revision,true).reason,'stale');
+ const latest=h.call('bookmark:list',a.id,0,'new');assert.equal(latest.items[0].title,'New');
+ assert.equal(h.call('bookmark:remove',a.id,0,latest.activation,item.id,latest.revision,false).reason,'stale');
+ h.native.failBookmarkWrite=true;assert.equal(h.call('bookmark:remove',a.id,0,latest.activation,item.id,latest.revision,true).reason,'storage');
+ assert.equal(h.native.bookmarkWrites.length,2);const readonly=h.call('bookmark:list',a.id,0,'');assert.equal(readonly.readOnly,true);assert.equal(readonly.items.length,1);assert.equal(h.writes.length,0);
+});
+test('main bookmark state ignores subframe, failed or mismatched native event and clears on renderer loss',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');const a=h.attach('persist:nova-main').wc;h.call('guest:active',a.id,false,0);
+ a.emit('did-start-navigation',{url:'https://main.test/',isMainFrame:true});a.url='https://main.test/';
+ a.emit('did-navigate',{},'https://stale.test/',200);assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable');
+ a.emit('did-navigate',{},'https://main.test/',200);assert.equal(h.call('bookmark:prepare',a.id,0).ok,true);
+ a.emit('did-start-navigation',{url:'https://subframe.test/',isMainFrame:false});assert.equal(h.call('bookmark:prepare',a.id,0).ok,true);
+ a.emit('did-start-navigation',{url:'https://main.test/#next',isMainFrame:true,isSameDocument:true});a.url='https://main.test/#next';a.emit('did-navigate-in-page',{},a.url,true);assert.equal(h.call('bookmark:prepare',a.id,0).url,a.url);
+ a.emit('did-start-navigation',{url:'https://failed.test/',isMainFrame:true});a.url='https://failed.test/';a.emit('did-fail-load',{},-105,'fixture','https://failed.test/',true);assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable');
+ bookmarkCommit(a,'https://main.test/');const p=h.call('bookmark:prepare',a.id,0);a.emit('render-process-gone');assert.equal(h.call('bookmark:add',p.token,'No',true).reason,'stale');
+ assert.equal(h.call('bookmark:prepare',a.id,0).reason,'unavailable');
+});
+
+test('bookmark confirmation expires and does not create data even if the same page remains active',()=>{
+ const h=harness(undefined,{clock:true});h.call('session:prepare','persist:nova-main','normal');const a=h.attach('persist:nova-main').wc;h.call('guest:active',a.id,false,0);bookmarkCommit(a,'https://fixture.test/');
+ const p=h.call('bookmark:prepare',a.id,0);assert.equal(p.ok,true);h.native.now+=30001;
+ assert.equal(h.call('bookmark:add',p.token,'Too late',true).reason,'stale');assert.equal(h.native.bookmarkWrites.length,0);
+});
+
+test('guest Ctrl+D only emits bookmark action for visible focused active committed normal page',()=>{
+ const h=harness();h.call('session:prepare','persist:nova-main','normal');h.call('session:prepare','nova-incog-123456abcdef','incognito');
+ const a=h.attach('persist:nova-main').wc,c=h.attach('nova-incog-123456abcdef').wc;const key={type:'keyDown',key:'D',control:true};
+ h.call('guest:active',a.id,false,0);let ev=denyEvent();a.emit('before-input-event',ev,key);assert.equal(ev.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],'bookmark-unavailable');
+ bookmarkCommit(a,'https://ordinary.test/');ev=denyEvent();a.emit('before-input-event',ev,key);assert.equal(ev.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],'bookmark');
+ const count=h.chrome.sent.length;const verifyIgnored=wc=>{const event=denyEvent();wc.emit('before-input-event',event,key);assert.equal(event.blocked,false);assert.equal(h.chrome.sent.length,count);};
+ verifyIgnored(c);a.focus=false;verifyIgnored(a);a.focus=true;
+ h.win.focus=false;verifyIgnored(a);h.win.focus=true;h.win.visible=false;verifyIgnored(a);h.win.visible=true;
+ a.hostWebContents=c;verifyIgnored(a);a.hostWebContents=h.chrome;
+ a.destroyed=true;verifyIgnored(a);a.destroyed=false;
+ ev=denyEvent();a.emit('before-input-event',ev,key);assert.equal(ev.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],'bookmark');
+ h.call('guest:active',c.id,false,0);bookmarkCommit(c,'https://private.test/');ev=denyEvent();c.emit('before-input-event',ev,key);assert.equal(ev.blocked,true);assert.equal(h.chrome.sent.at(-1)[1],'bookmark-unavailable');assert.equal(h.native.bookmarkWrites.length,0);
 });

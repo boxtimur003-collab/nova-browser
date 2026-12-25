@@ -4,6 +4,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const h = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const I = {
+  bookmark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
   reopen: '<path d="M4 10V4m0 6h6M4 10a8 8 0 1 1-1 6"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.3"/><path d="m15 15 5 5"/>',
   home: '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h5v-6h4v6h5V10"/>',
@@ -397,7 +398,7 @@ function bindWebview(t) {
 }
 
 function activate(id) {
-  if(S.active!==id){reopenContextEpoch++;closeFind(false);if(S.panel==='vault')closePanel(false);}
+  if(S.active!==id){reopenContextEpoch++;closeFind(false);if(S.panel==='vault'||S.panel==='bookmarks')closePanel(false);else if(bookmarkAdding&&activeModal?.sensitive)activeModal.close(null);}
   S.active = id;
   for (const t of S.tabs) t.wv.classList.toggle('active', t.id === id);
   const t = cur();
@@ -502,6 +503,7 @@ function updateNav() {
   $('#reload').innerHTML = svg(loading ? 'close' : 'reload');
   $('#reload').title = loading ? 'Остановить' : 'Обновить (Ctrl+R)';
   $('#reload').setAttribute('aria-label',$('#reload').title);updateSiteState(t);updateLoadError(t,back);
+  const bookmarkAdd=$('#bookmark-add');if(S.panel==='bookmarks'&&bookmarkAdd)bookmarkAdd.disabled=bookmarkAdd.dataset.readOnly==='true'||!canBookmark(t);
 }
 
 function updateLoadError(t,back){
@@ -663,11 +665,12 @@ function closePanel(restore=true){
   if(!S.panel)return;
   const opener=panelReturn,p=$('#panel');
   if(S.panel==='vault'){vaultEpoch++;clearVaultExpiry();if(activeModal?.sensitive)activeModal.close(null);p.replaceChildren();void Promise.resolve(nova.vault.lock()).catch(()=>{});}
+  if(S.panel==='bookmarks'&&activeModal?.sensitive)activeModal.close(null);
   panelEpoch++;S.panel=null;panelReturn=null;p.hidden=true;p.textContent='';p.removeAttribute('aria-labelledby');p.removeAttribute('aria-busy');markSide();
   if(restore)restoreChromeFocus(opener);
 }
 function panelHeader(title){return '<div class="panel-head"><h2 id="panel-heading">'+esc(title)+'</h2><button class="icon-btn panel-close" aria-label="Закрыть панель" title="Закрыть">'+svg('close',18)+'</button></div>';}
-function focusPanel(p,name){const target=name==='history'?$('#hq',p)||$('.panel-close',p):$('.panel-close',p);if(usableFocus(target))target.focus();}
+function focusPanel(p,name){const target=name==='history'?$('#hq',p)||$('.panel-close',p):name==='bookmarks'?$('#bookmark-search',p)||$('.panel-close',p):$('.panel-close',p);if(usableFocus(target))target.focus();}
 function renderPanel(name,focus=false,loading=false){
   const p=$('#panel'),epoch=++panelEpoch,previous=document.activeElement,wasInPanel=p.contains(previous);
   if(loading){p.innerHTML='<div class="empty-state" role="status">Загрузка…</div>';p.removeAttribute('aria-labelledby');}
@@ -687,6 +690,7 @@ function renderPanel(name,focus=false,loading=false){
 }
 function showPanel(name) {
   const p=$('#panel');if(!panels[name])return;
+  if(name==='bookmarks'&&cur()?.mode!=='normal'){toast('Закладки доступны только в обычных вкладках');return;}
   if(S.panel===name){closePanel();return;}
   const opener=S.panel?panelReturn:F.open?F.previous:document.activeElement;
   closeFind(false);if(S.panel)closePanel(false);
@@ -695,6 +699,79 @@ function showPanel(name) {
 function markSide() { document.querySelectorAll('#side [data-p]').forEach((b) => b.classList.toggle('on', b.dataset.p === S.panel)); }
 const rerender=()=>{if(S.panel)renderPanel(S.panel);};
 $('#panel').addEventListener('click',e=>{if(e.target.closest('.panel-close'))closePanel();});
+
+/* Ordinary bookmarks: explicit local save, no private tab capture or suggestions. */
+const bookmarkMessages={unavailable:'Закладки доступны только для обычных страниц.',stale:'Страница или список изменились. Повторите действие.',storage:'Не удалось подтвердить сохранение. Закладки доступны только для чтения.',capacity:'Достигнут предел закладок.',duplicate:'Эта страница уже в закладках.',invalid:'Проверьте название закладки.'};
+const bookmarkNotice=result=>toast(bookmarkMessages[result?.reason]||'Не удалось выполнить действие с закладкой');
+function canBookmark(t){return !!t?.ready&&t.mode==='normal'&&!t.mainPending&&!t.failed&&!isStart(t.committedUrl)&&!!safeWebUrl(t.committedUrl)&&t.committedUrl.length<=4096&&Number.isSafeInteger(t.wcId);}
+let bookmarkAdding=false;
+async function addBookmark(){
+  const t=cur();
+  if(bookmarkAdding||activeModal||$('#overlay').classList.contains('on'))return;
+  if(!canBookmark(t)){bookmarkNotice({reason:'unavailable'});return;}
+  bookmarkAdding=true;let token=null;
+  try{
+    closeFind(false);
+    if(S.panel&&S.panel!=='bookmarks')closePanel();
+    const nav=t.navGeneration,epoch=F.epoch;
+    const stillHere=()=>cur()===t&&canBookmark(t)&&t.navGeneration===nav&&F.epoch===epoch&&!document.hidden&&document.hasFocus();
+    const ready=await syncFindGuest();if(!ready||!stillHere())return;
+    const prepared=await nova.bookmarks.prepare(t.wcId,epoch);
+    if(!prepared?.ok){bookmarkNotice(prepared);return;}
+    token=prepared.token;
+    if(!stillHere()||!safeWebUrl(prepared.url))return;
+    const values=await modal({title:'Добавить закладку',text:'Адрес: '+prepared.url+'\nЗакладка сохранится только в обычном локальном списке.',fields:[{placeholder:'Название закладки',value:prepared.title||''}],ok:'Сохранить',sensitive:true,expires:25000});
+    if(!values||!stillHere())return;
+    const title=values[0];if(typeof title!=='string'||!title.trim()||title.length>256){bookmarkNotice({reason:'invalid'});return;}
+    const result=await nova.bookmarks.add(token,title,true);token=null;
+    if(!stillHere())return;
+    if(result?.ok){toast('Закладка сохранена');if(S.panel==='bookmarks')rerender();}
+    else bookmarkNotice(result);
+  }catch{toast('Не удалось выполнить действие с закладкой');}
+  finally{if(token)await Promise.resolve(nova.bookmarks?.cancel(token)).catch(()=>{});bookmarkAdding=false;}
+}
+panels.bookmarks=async(p,renderEpoch=panelEpoch)=>{
+  const source=cur();if(source?.mode!=='normal')return;
+  p.innerHTML=panelHeader('Закладки')+'<p class="sub">Сохранённые вручную страницы обычного режима. Никаких внешних запросов для списка.</p><button class="btn primary" id="bookmark-add">Добавить текущую страницу</button><input class="field bookmark-search" id="bookmark-search" aria-label="Поиск по закладкам" placeholder="Поиск по закладкам" maxlength="256"><p id="bookmark-status" class="sub" role="status" aria-live="polite"></p><div id="bookmark-list"></div>';
+  const list=$('#bookmark-list',p),search=$('#bookmark-search',p),status=$('#bookmark-status',p),add=$('#bookmark-add',p);
+  const stillHere=()=>renderEpoch===panelEpoch&&S.panel==='bookmarks'&&source===cur()&&source.mode==='normal'&&list.isConnected&&!document.hidden;
+  let request=0;
+  add.disabled=!canBookmark(source);add.onclick=()=>void addBookmark();
+  async function load(){
+    const seq=++request,q=search.value;status.textContent='';list.replaceChildren();
+    try{
+      const ready=await syncFindGuest();if(!ready||!stillHere()||seq!==request){if(stillHere()&&seq===request)status.textContent='Закладки недоступны.';return;}
+      const epoch=F.epoch,result=await nova.bookmarks.list(source.wcId,epoch,q);
+      if(!stillHere()||seq!==request||epoch!==F.epoch)return;
+      if(!result?.ok){status.textContent='Закладки недоступны.';return;}
+      add.dataset.readOnly=String(!!result.readOnly);add.disabled=result.readOnly||!canBookmark(source);
+      if(result.readOnly)status.textContent='Файл закладок доступен только для чтения. Исходные данные не перезаписываются.';
+      if(!result.items.length){list.appendChild(h('p','empty-state',q?'Ничего не найдено':'Закладок пока нет. Нажмите Ctrl+D на обычной странице.'));return;}
+      const valid=()=>stillHere()&&epoch===F.epoch&&seq===request&&document.hasFocus();
+      for(const item of result.items){
+        const row=h('div','row bookmark-row'),open=h('button','bookmark-open'),title=h('span','t1'),url=h('span','t2'),actions=h('div','actions');
+        title.textContent=item.title;url.textContent=item.url;open.title=item.url;open.setAttribute('aria-label','Открыть закладку '+item.title);open.append(title,url);
+        open.onclick=()=>{const u=safeWebUrl(item.url);if(valid()&&u){closePanel();navigate(u);}};
+        const edit=h('button','icon-btn',svg('edit',16)),remove=h('button','icon-btn',svg('trash',16));
+        edit.title='Изменить название';edit.setAttribute('aria-label','Изменить название '+item.title);
+        remove.title='Удалить закладку';remove.setAttribute('aria-label','Удалить закладку '+item.title);
+        edit.disabled=remove.disabled=!!result.readOnly;
+        edit.onclick=async()=>{
+          if(!valid())return;
+          const values=await modal({title:'Изменить название',text:item.url,fields:[{placeholder:'Название закладки',value:item.title}],ok:'Сохранить',sensitive:true});
+          if(!values||!valid())return;
+          try{const answer=await nova.bookmarks.edit(source.wcId,epoch,result.activation,item.id,result.revision,values[0],true);if(!stillHere())return;if(answer?.ok)toast('Название сохранено');else bookmarkNotice(answer);await load();}catch{bookmarkNotice(null);}
+        };
+        remove.onclick=async()=>{
+          if(!valid()||!await modal({title:'Удалить закладку?',text:item.title+'\n'+item.url,ok:'Удалить',danger:true,sensitive:true})||!valid())return;
+          try{const answer=await nova.bookmarks.remove(source.wcId,epoch,result.activation,item.id,result.revision,true);if(!stillHere())return;if(answer?.ok)toast('Закладка удалена');else bookmarkNotice(answer);await load();}catch{bookmarkNotice(null);}
+        };
+        actions.append(edit,remove);row.append(open,actions);list.appendChild(row);
+      }
+    }catch{if(stillHere()&&seq===request)status.textContent='Закладки недоступны.';}
+  }
+  search.oninput=()=>void load();await load();
+};
 
 panels.history = async (p) => {
   p.innerHTML = `${panelHeader("История")}<p class="sub">Сохраняется только в обычном режиме.</p>
@@ -854,7 +931,7 @@ const SHORTCUTS=[
     ['Следующая вкладка','Ctrl + Tab'],['Предыдущая вкладка','Ctrl + Shift + Tab'],
     ['Выбор вкладки в полосе вкладок','← / →, Home / End']
   ]],['Навигация',[
-    ['Адресная строка','Ctrl + L'],['Обновить','Ctrl + R'],['Назад','Alt + ←'],['Вперёд','Alt + →']
+    ['Адресная строка','Ctrl + L'],['Добавить обычную закладку','Ctrl + D'],['Обновить','Ctrl + R'],['Назад','Alt + ←'],['Вперёд','Alt + →']
   ]],['Поиск на странице',[
     ['Открыть поиск','Ctrl + F'],['Следующее совпадение','Enter / F3'],['Предыдущее совпадение','Shift + Enter / Shift + F3']
   ]],['Управление интерфейсом',[
@@ -888,6 +965,8 @@ function cmd(c) {
   activeMenu?.close(false);
   const t = cur(), i = S.tabs.indexOf(t);
   switch (c) {
+    case 'bookmark': void addBookmark();break;
+    case 'bookmark-unavailable': bookmarkNotice({reason:'unavailable'});break;
     case 'zoomin': void shortcutZoom('in');break;
     case 'zoomout': void shortcutZoom('out');break;
     case 'zoomreset': void shortcutZoom('reset');break;
@@ -940,6 +1019,7 @@ async function init() {
     {icon:'home',label:'Домашняя страница',fn:()=>{const t=cur();if(t){closePanel();navigate(startUrl(t.mode),true);}}},
     {icon:'search',label:'Найти на странице',fn:openFind},
     {zoom:true},
+    {icon:'bookmark',label:'Закладки',fn:()=>showPanel('bookmarks')},
     {icon:'clock',label:'История',fn:()=>showPanel('history')},
     {icon:'download',label:'Загрузки',fn:()=>showPanel('downloads')},
     {icon:'layers',label:'Профили Ultra',fn:()=>showPanel('envs')},
@@ -952,7 +1032,7 @@ async function init() {
     const text=t?.failed||t?.loading||t?.mainPending?'Соединение с сайтом ещё не подтверждено.':u?(new URL(u).protocol==='https:'?'HTTPS шифрует соединение, но не гарантирует, что сайт безопасен.':'HTTP не шифрует данные. Не вводите пароли или платёжные данные.')+'\n'+new URL(u).origin:'Стартовая страница хранится локально. Запрос отправляется выбранной поисковой системе только после ввода.';
     modal({title:'Сведения о странице',text,ok:'Закрыть',cancel:''});
   };
-  const hideSensitive=()=>{vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);if(S.panel==='vault')closePanel(false);else void nova.vault.lock().catch(()=>{});};
+  const hideSensitive=()=>{vaultEpoch++;if(activeModal?.sensitive)activeModal.close(null);if(S.panel==='vault')closePanel(false);else{if(S.panel==='bookmarks')closePanel(false);void nova.vault.lock().catch(()=>{});}};
   window.addEventListener('blur',hideSensitive);document.addEventListener('visibilitychange',()=>{if(document.hidden){hideSensitive();closeFind(false);}});
   document.addEventListener('keydown',e=>{
     if(activeModal||$('#overlay').classList.contains('on'))return;
@@ -960,6 +1040,7 @@ async function init() {
     else if((e.ctrlKey||e.metaKey)&&!e.altKey&&['+','='].includes(e.key)){e.preventDefault();if(!e.repeat)void shortcutZoom('in');}
     else if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key==='-'){e.preventDefault();if(!e.repeat)void shortcutZoom('out');}
     else if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key==='0'){e.preventDefault();if(!e.repeat)void shortcutZoom('reset');}
+    else if(e.key.toLowerCase()==='d'&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey){e.preventDefault();if(!e.repeat)void addBookmark();}
     else if(e.key.toLowerCase()==='f'&&(e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey){e.preventDefault();openFind();}
     else if(F.open&&e.key==='Escape'){e.preventDefault();closeFind();}
     else if(F.open&&e.key==='F3'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();stepFind(e.shiftKey?'prev':'next');}

@@ -6,6 +6,12 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {TextDecoder}=require('node:util');
 const MAX_BYTES = 64 * 1024 * 1024;
+const BOOKMARK_MAX_BYTES=1024*1024;
+// Only two internal fixed files. Never accept a path/name from IPC.
+const FILES=Object.freeze({
+  metadata:Object.freeze({name:'nova-data.json',temp:'.nova-data-',max:MAX_BYTES}),
+  bookmarks:Object.freeze({name:'timurbrowser-bookmarks-v1.json',temp:'.timurbrowser-bookmarks-v1-',max:BOOKMARK_MAX_BYTES})
+});
 const statOptions = { bigint: true };
 const sameId = (a,b) => !!a && !!b && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
 const sameVersion = (a,b) => sameId(a,b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
@@ -44,9 +50,12 @@ function selectLegacyRoot(appData){
 }
 
 class ProfileStore {
-  constructor(root,rootId=null) {
+  constructor(root,rootId=null,kind='metadata') {
+    if(typeof kind!=='string'||!Object.hasOwn(FILES,kind))fail();
+    const spec=FILES[kind];
     this.root = path.resolve(root);
-    this.file = path.join(this.root,'nova-data.json');
+    this.file = path.join(this.root,spec.name);
+    this.maxBytes=spec.max;this.tempPrefix=spec.temp;
     this.rootId = rootId;
     this.expected = undefined; // must read, even for first launch
   }
@@ -63,7 +72,7 @@ class ProfileStore {
     let st;
     try { st = fs.lstatSync(file,statOptions); }
     catch (e) { if(missing && e?.code==='ENOENT') return null; throw e; }
-    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1n || st.size > BigInt(MAX_BYTES)) fail();
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1n || st.size > BigInt(this.maxBytes)) fail();
     if (pathKey(fs.realpathSync.native(file)) !== pathKey(path.join(fs.realpathSync.native(this.root),path.basename(file)))) fail();
     return st;
   }
@@ -91,11 +100,11 @@ class ProfileStore {
   write(value) {
     this.checkExpected();
     const bytes=Buffer.from(JSON.stringify(value),'utf8');
-    if(bytes.length>MAX_BYTES)fail();
+    if(bytes.length>this.maxBytes)fail();
     // Exclusive unpredictable temp in the checked same directory. A failed
     // write leaves only its own candidate file; never follow the old fixed
     // .tmp name and never remove a file at an untrusted/replaced path.
-    const tmp=path.join(this.root,'.nova-data-'+crypto.randomBytes(16).toString('hex')+'.tmp');
+    const tmp=path.join(this.root,this.tempPrefix+crypto.randomBytes(16).toString('hex')+'.tmp');
     const fd=fs.openSync(tmp,'wx',0o600);
     let written;
     try {
@@ -113,4 +122,4 @@ class ProfileStore {
     this.expected=committed;
   }
 }
-module.exports={ProfileStore,MAX_BYTES,selectLegacyRoot,verifyLegacyRoot};
+module.exports={ProfileStore,MAX_BYTES,BOOKMARK_MAX_BYTES,selectLegacyRoot,verifyLegacyRoot};

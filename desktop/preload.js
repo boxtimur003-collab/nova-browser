@@ -20,6 +20,14 @@ contextBridge.exposeInMainWorld('nova', {
     touch: (id) => inv('env:touch', id),
     remove: (id) => inv('env:remove', id)
   },
+  bookmarks: {
+    prepare:(id,epoch)=>inv('bookmark:prepare',id,epoch),
+    cancel:token=>inv('bookmark:cancel',token),
+    add:(token,title,confirmed)=>inv('bookmark:add',token,title,confirmed),
+    list:(id,epoch,q)=>inv('bookmark:list',id,epoch,q),
+    edit:(id,epoch,activation,entryId,revision,title,confirmed)=>inv('bookmark:edit',id,epoch,activation,entryId,revision,title,confirmed),
+    remove:(id,epoch,activation,entryId,revision,confirmed)=>inv('bookmark:remove',id,epoch,activation,entryId,revision,confirmed)
+  },
   history: {
     add: (url, title) => inv('history:add', url, title),
     list: (q) => inv('history:list', q),

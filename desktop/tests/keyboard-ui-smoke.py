@@ -88,7 +88,8 @@ with sync_playwright() as pw:
   p.keyboard.press('End');assert p.evaluate('document.activeElement.textContent.trim()')=='Горячие клавиши'
   p.keyboard.press('Enter');p.wait_for_function("document.querySelector('#panel-heading')?.textContent==='Горячие клавиши'")
   assert has_focus('.panel-close') and p.get_by_role('region',name='Горячие клавиши').is_visible()
-  assert p.locator('#panel .shortcut-row').count()==21
+  assert p.locator('#panel .shortcut-row').count()==22
+  assert p.locator('.shortcut-row').filter(has_text='Добавить обычную закладку').inner_text().endswith('Ctrl + D')
   assert p.locator('#panel').evaluate('e=>e.scrollWidth<=e.clientWidth+1')
   for row in p.locator('.shortcut-row').all():assert row.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
   if OUT:p.screenshot(path=str(OUT/f'shortcuts-{name}.png'))
