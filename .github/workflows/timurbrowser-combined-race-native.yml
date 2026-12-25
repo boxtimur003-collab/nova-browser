@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-race:
-    if: false
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/timurbrowser-combined-race-dec25' && github.repository == 'boxtimur003-collab/nova-browser' && github.run_attempt == 1 && github.event.before == 'bbf37dc547cb313e5cc0db72495ad71a3dfed317'
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
