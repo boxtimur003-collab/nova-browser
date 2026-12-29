@@ -1,7 +1,6 @@
 package app.nova.browser
 
 import android.annotation.SuppressLint
-import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -11,8 +10,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -27,6 +26,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -52,7 +52,6 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
@@ -61,14 +60,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.UUID
+import java.io.File
+import java.util.concurrent.Executors
 
-private val BG = Color.parseColor("#0B0820")
-private val SURF = Color.parseColor("#181338")
-private val ACC = Color.parseColor("#7C5CFF")
-private val TXT = Color.parseColor("#ECE8FF")
-private val DIM = Color.parseColor("#9B92C9")
+private val BG = Color.parseColor("#151B27")
+private val SURF = Color.parseColor("#242E3F")
+private val ACC = Color.parseColor("#9CAAFF")
+private val TXT = Color.parseColor("#EDF2FC")
+private val DIM = Color.parseColor("#A6B2C9")
 private val INCOG = Color.parseColor("#A855F7")
-private val ENV_COLORS = listOf("#7C5CFF", "#22D3EE", "#F59E0B", "#10B981", "#EF4444", "#EC4899", "#3B82F6", "#84CC16")
+private val ENV_COLORS = listOf("#9CAAFF", "#22D3EE", "#F59E0B", "#10B981", "#EF4444", "#EC4899", "#3B82F6", "#84CC16")
     .map { Color.parseColor(it) }
 
 private val TRACKERS = setOf(
@@ -87,38 +88,15 @@ private val ENGINES = linkedMapOf(
 
 private const val ASSET_HOST = "https://appassets.androidplatform.net/"
 
-/** Скрипт, который ловит формы входа и просит у приложения сохранённый пароль. */
-private const val PW_JS = """
-(function(){
- if(window.__novaPw)return;window.__novaPw=true;
- var B=window.novaBridge;if(!B)return;
- var secure=location.protocol==='https:'||location.hostname==='localhost';
- function vis(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}
- function pws(){return Array.prototype.filter.call(document.querySelectorAll('input[type=password]'),vis);}
- function userFor(pw){var s=pw.form||document,c=s.querySelectorAll('input'),u=null;
-  for(var i=0;i<c.length;i++){if(c[i]===pw)break;var t=(c[i].type||'text').toLowerCase();
-   if(vis(c[i])&&(t==='text'||t==='email'||t==='tel'))u=c[i];}return u;}
- var last='';
- function snap(){if(!secure)return;var p=pws();
-  for(var i=0;i<p.length;i++){if(!p[i].value)continue;var u=userFor(p[i]);
-   var k=(u?u.value:'')+'\u0000'+p[i].value;
-   if(k!==last){last=k;B.postMessage(JSON.stringify({t:'submit',u:u?u.value:'',p:p[i].value}));}return;}}
- document.addEventListener('submit',snap,true);
- document.addEventListener('keydown',function(e){if(e.key==='Enter')snap();},true);
- document.addEventListener('click',function(e){
-  var b=e.target.closest&&e.target.closest('button,input[type=submit],[role=button]');
-  if(b&&(b.matches('[type=submit]')||/log|sign|войти|вход|continue|next|submit|далее|продолж/i.test(b.textContent||b.value||'')))snap();},true);
- function set(el,v){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v);
-  el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));}
- B.onmessage=function(e){try{var m=JSON.parse(e.data);
-  if(m.t==='fill'){var p=pws()[0];if(!p)return;var u=userFor(p);if(u&&m.u)set(u,m.u);set(p,m.p);}}catch(x){}};
- var asked=false;
- function ask(){if(asked||!secure)return;if(pws().length){asked=true;B.postMessage(JSON.stringify({t:'need'}));}}
- document.addEventListener('DOMContentLoaded',function(){ask();
-  if(document.documentElement)new MutationObserver(ask).observe(document.documentElement,{childList:true,subtree:true});});
- setTimeout(ask,800);
-})();
-"""
+/** Strict HTTP(S) URL policy for user and page navigation. */
+private fun safeWebUrl(raw: String?): String? {
+    if (raw == null || raw.length > 8192 || raw.any { it.code < 32 || it.code in 127..159 || it.code in 0x202a..0x202e || it.code in 0x2066..0x2069 }) return null
+    val uri = try { Uri.parse(raw) } catch (_: Exception) { return null }
+    if (uri.scheme?.lowercase() !in listOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null) return null
+    // Reject ambiguous authority and disguised local filesystem path.
+    if (raw.contains('\\')) return null
+    return raw
+}
 
 class MainActivity : AppCompatActivity() {
 
@@ -138,7 +116,25 @@ class MainActivity : AppCompatActivity() {
     private val envs = mutableListOf<Env>()
     private val handler = Handler(Looper.getMainLooper())
     private var unlockedUntil = 0L
+    private var vaultVisible = false
+    private var vaultDialog: AlertDialog? = null
+    private var activityActive = false
+    private val vaultExpiry = Runnable { if(!unlocked()) closeVaultDialog() }
     private var fileCb: ValueCallback<Array<Uri>>? = null
+    private var fileTab: Tab? = null
+    private var fileUrl: String? = null
+    private var filePickerInFlight = false
+    private var downloadPrompt = false
+    private data class DownloadChoice(val tabId: Int, val page: String, val url: String, val name: String)
+    private var pendingDownload: DownloadChoice? = null
+    private var downloadRunning = false
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val pendingUltraCleanup = mutableSetOf<String>()
+    private val envRecords = linkedMapOf<String, JSONObject>()
+    private var envsWritable = true
+    private var cleanupWritable = true
+    private var sessionWritable = true
+    private var historyWritable = true
 
     private lateinit var prefs: SharedPreferences
     private var vault: SharedPreferences? = null
@@ -157,8 +153,42 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabList: LinearLayout
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(r.resultCode, r.data))
-        fileCb = null
+        val selected = if (fileTab === cur && fileTab?.web?.url == fileUrl)
+            WebChromeClient.FileChooserParams.parseResult(r.resultCode, r.data)?.filter { it.scheme == "content" }?.toTypedArray()
+            else null
+        fileCb?.onReceiveValue(selected)
+        fileCb = null; fileTab = null; fileUrl = null; filePickerInFlight = false
+    }
+
+    private val downloadPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val request = pendingDownload
+        pendingDownload = null
+        val target = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && request != null && target?.scheme == "content" && cur?.id == request.tabId &&
+            cur?.web?.url == request.page && !downloadRunning && !isDestroyed) {
+            downloadRunning = true
+            toast("Загрузка началась")
+            downloadExecutor.execute {
+                var tmp: File? = null
+                var success = false
+                try {
+                    val staging = File.createTempFile("download-", ".part", cacheDir)
+                    tmp = staging
+                    SafeDownload.fetch(request.url, staging)
+                    if (Thread.currentThread().isInterrupted) throw java.io.IOException("Cancelled")
+                    contentResolver.openOutputStream(target, "w")?.use { out ->
+                        staging.inputStream().use { input -> input.copyTo(out) }
+                    } ?: throw java.io.IOException("Cannot open destination")
+                    success = true
+                } catch (_: Exception) { /* Generic local UI feedback; no URL/token log. */ }
+                finally { tmp?.delete() }
+                val done = success
+                runOnUiThread {
+                    downloadRunning = false
+                    if (!isDestroyed) toast(if (done) "Файл сохранён: ${request.name}" else "Загрузка не завершена. HTTPS-переходы на другой сайт запрещены; проверьте ссылку.")
+                }
+            }
+        }
     }
 
     private val multi: Boolean
@@ -181,6 +211,9 @@ class MainActivity : AppCompatActivity() {
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
         loadEnvs()
+        val pending = try { prefs.getStringSet("pendingUltraCleanup", emptySet())?.toSet() } catch (_: Exception) { null }
+        if (pending == null || !envsWritable || pending.any { id -> !LegacyState.profileId(id) || envs.none { it.id == id } }) cleanupWritable = false
+        else pendingUltraCleanup.addAll(pending)
         setContentView(buildUi())
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -197,6 +230,7 @@ class MainActivity : AppCompatActivity() {
 
         cleanupProfiles()
         restoreSession()
+        if (!envsWritable || !cleanupWritable) toast("Данные сред не удалось проверить. Автоматические изменения и очистка отключены.")
         handleIntent(intent)
     }
 
@@ -207,15 +241,22 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityActive = true
         updateSecure()
     }
 
     override fun onPause() {
+        activityActive = false
+        unlockedUntil = 0L
+        closeVaultDialog()
         super.onPause()
         saveSession()
     }
 
     override fun onDestroy() {
+        closeVaultDialog()
+        fileCb?.onReceiveValue(null); fileCb = null; fileTab = null; fileUrl = null
+        downloadExecutor.shutdownNow()
         tabs.forEach { host.removeView(it.web); it.web.destroy() }
         tabs.clear()
         wipeIncognito()
@@ -224,7 +265,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIntent(i: Intent?) {
         val u = i?.data ?: return
-        if (u.scheme == "http" || u.scheme == "https") openTab(Mode.NORMAL, u.toString())
+        safeWebUrl(u.toString())?.let { openTab(Mode.NORMAL, it) }
     }
 
     /* ============================ интерфейс ============================ */
@@ -264,7 +305,8 @@ class MainActivity : AppCompatActivity() {
             setOnEditorActionListener { _, _, _ -> go(text.toString()); true }
             setOnFocusChangeListener { v, f -> if (f) (v as EditText).selectAll() }
         }
-        top.addView(addr, lp(0, dp(44), 1f))
+        addr.contentDescription = "Адрес или поисковый запрос"
+        top.addView(addr, lp(0, dp(48), 1f))
         col.addView(top, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // полоса режима (Инкогнито / Ultra)
@@ -295,7 +337,7 @@ class MainActivity : AppCompatActivity() {
         col.addView(host, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // нижняя панель
-        val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(Color.parseColor("#120E2E")) }
+        val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(Color.parseColor("#1E2736")) }
         btnBack = tv("‹", 30f) { cur?.web?.let { if (it.canGoBack()) it.goBack() } }
         btnFwd = tv("›", 30f) { cur?.web?.let { if (it.canGoForward()) it.goForward() } }
         val btnReload = tv("↻", 22f) { cur?.web?.reload() }
@@ -305,6 +347,11 @@ class MainActivity : AppCompatActivity() {
             addView(tabCount, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
         }
         val btnMenu = tv("⋮", 24f).apply { setOnClickListener { showMenu(this) } }
+        btnBack.contentDescription = "Назад"
+        btnFwd.contentDescription = "Вперёд"
+        btnReload.contentDescription = "Обновить"
+        tabsCell.contentDescription = "Вкладки"
+        btnMenu.contentDescription = "Меню браузера"
         for (v in listOf(btnBack, btnFwd, btnReload, tabsCell, btnMenu)) nav.addView(v, lp(0, dp(52), 1f))
         col.addView(nav, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(col, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -344,18 +391,21 @@ class MainActivity : AppCompatActivity() {
         tabCount.text = tabs.size.toString()
         if (t == null) return
         if (!addr.hasFocus()) addr.setText(if (isStart(t.url)) "" else t.url)
+        val insecure = t.url.startsWith("http://", ignoreCase = true)
+        addr.contentDescription = if (insecure) "Незашифрованный HTTP. Адрес сайта" else "Адрес или поисковый запрос"
         btnBack.alpha = if (t.web.canGoBack()) 1f else 0.35f
         btnFwd.alpha = if (t.web.canGoForward()) 1f else 0.35f
-        if (t.mode == Mode.NORMAL) strip.visibility = View.GONE else {
+        if (t.mode == Mode.NORMAL && !insecure) strip.visibility = View.GONE else {
             strip.visibility = View.VISIBLE
-            strip.text = if (t.mode == Mode.INCOGNITO) "Инкогнито: без следов после сеанса" else "Ultra · ${t.env?.name}: отдельная изолированная среда"
+            val modeText = when (t.mode) { Mode.NORMAL -> ""; Mode.INCOGNITO -> "Инкогнито · очистка может завершиться после перезапуска"; Mode.ULTRA -> "Ultra · ${t.env?.name}: отдельная изолированная среда" }
+            strip.text = listOf(modeText, if (insecure) "HTTP: соединение не зашифровано" else "").filter { it.isNotEmpty() }.joinToString(" · ")
             strip.setBackgroundColor(colorOf(t) and 0x00FFFFFF or 0xCC000000.toInt())
         }
     }
 
     private fun updateSecure() {
         val t = cur
-        if (t != null && t.mode != Mode.NORMAL) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (vaultVisible || (t != null && t.mode != Mode.NORMAL)) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
@@ -394,15 +444,17 @@ class MainActivity : AppCompatActivity() {
 
     /* ============================ вкладки ============================ */
 
-    private fun engineUrl() = (ENGINES[prefs.getString("engine", "google")] ?: ENGINES.getValue("google")).second
+    private fun engineKey(): String = try { prefs.getString("engine","google")?.takeIf{ENGINES.containsKey(it)}?:"google" } catch(_:Exception){"google"}
+    private fun ultraNewEnv(): Boolean = try {prefs.getBoolean("ultraNewEnv",true)}catch(_:Exception){true}
+    private fun engineUrl() = ENGINES.getValue(engineKey()).second
 
     private fun startUrl(mode: Mode) =
-        "${ASSET_HOST}assets/start.html?mode=${mode.name.lowercase()}&se=${prefs.getString("engine", "google")}"
+        "${ASSET_HOST}assets/start.html?mode=${mode.name.lowercase()}&se=${engineKey()}"
 
     private fun toUrl(input: String): String? {
         val s = input.trim()
         if (s.isEmpty()) return null
-        if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(s)) return s
+        if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(s)) return safeWebUrl(s)
         if (!s.contains(' ') && Regex("^[\\w-]+(\\.[\\w-]+)+(:\\d+)?([/?#].*)?$").matches(s)) return "https://$s"
         return engineUrl() + Uri.encode(s)
     }
@@ -419,11 +471,12 @@ class MainActivity : AppCompatActivity() {
     private fun needNewWebView() {
         AlertDialog.Builder(this)
             .setTitle("Нужно обновить WebView")
-            .setMessage("Режимы Инкогнито и Ultra используют раздельные профили, для них требуется Android System WebView версии 110 или новее. Обновите его в Google Play и перезапустите Nova.")
+            .setMessage("Режимы Инкогнито и Ultra используют раздельные профили, для них требуется Android System WebView версии 110 или новее. Обновите его в Google Play и перезапустите TimurBrowser.")
             .setPositiveButton("OK", null).show()
     }
 
     private fun openTab(mode: Mode, url: String? = null, env: Env? = null, activate: Boolean = true, load: Boolean = true): Tab? {
+        if (tabs.size >= 24) { toast("Закройте одну из вкладок (максимум 24)"); return null }
         var profile: String? = null
         var e = env
         if (mode != Mode.NORMAL) {
@@ -432,16 +485,18 @@ class MainActivity : AppCompatActivity() {
                 if (incogProfile == null) incogProfile = "incog_" + UUID.randomUUID().toString().replace("-", "").take(12)
                 profile = incogProfile
             } else {
-                if (e == null) e = newEnv()
+                if (e == null) e = newEnv() ?: return null
+                if(!cleanupWritable){toast("Не удалось подтвердить состояние среды");return null}
+                if (pendingUltraCleanup.contains(e.id)) { toast("Среда ожидает очистки"); return null }
                 profile = "ultra_" + e.id
             }
         }
-        val w = createWebView(mode, profile)
+        val w = createWebView(mode, profile) ?: return null
         val t = Tab(++seq, mode, e, w)
         tabs.add(t)
         w.visibility = View.GONE
         host.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        if (load) w.loadUrl(url ?: startUrl(mode))
+        if (load) w.loadUrl(safeWebUrl(url) ?: startUrl(mode))
         if (activate) select(t) else refreshChrome()
         return t
     }
@@ -458,6 +513,7 @@ class MainActivity : AppCompatActivity() {
     private fun closeTab(t: Tab) {
         val i = tabs.indexOf(t)
         if (i < 0) return
+        if (fileTab === t) { fileCb?.onReceiveValue(null); fileCb = null; fileTab = null; fileUrl = null }
         tabs.removeAt(i)
         host.removeView(t.web); t.web.destroy()
         if (t.mode == Mode.INCOGNITO && tabs.none { it.mode == Mode.INCOGNITO }) wipeIncognito()
@@ -469,17 +525,30 @@ class MainActivity : AppCompatActivity() {
     /* ============================ WebView и изоляция ============================ */
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(mode: Mode, profile: String?): WebView {
+    private fun createWebView(mode: Mode, profile: String?): WebView? {
         val w = WebView(this)
-        if (profile != null) {
-            // Каждый профиль хранит свои cookie, localStorage, кэш и разрешения отдельно
-            ProfileStore.getInstance().getOrCreateProfile(profile)
-            WebViewCompat.setProfile(w, profile)
+        val profileCookies: CookieManager = try {
+            if (mode == Mode.NORMAL) {
+                if (profile != null) throw IllegalStateException("normal profile mismatch")
+                CookieManager.getInstance()
+            } else {
+                if (profile == null || !profile.matches(Regex("^(incog|ultra)_[0-9a-f]{12}$"))) throw IllegalStateException("private profile missing")
+                val expected = ProfileStore.getInstance().getOrCreateProfile(profile)
+                WebViewCompat.setProfile(w, profile)
+                val actual = WebViewCompat.getProfile(w)
+                if (actual.name != profile || expected.name != profile) throw IllegalStateException("private profile mismatch")
+                actual.cookieManager
+            }
+        } catch (_: Exception) {
+            w.destroy()
+            toast("Изолированный профиль недоступен. Вкладка не открыта.")
+            return null
         }
         w.setBackgroundColor(BG)
         w.settings.apply {
             javaScriptEnabled = true; domStorageEnabled = true
             allowFileAccess = false; allowContentAccess = false
+            allowFileAccessFromFileURLs = false; allowUniversalAccessFromFileURLs = false
             builtInZoomControls = true; displayZoomControls = false
             setSupportMultipleWindows(true); javaScriptCanOpenWindowsAutomatically = false
             mediaPlaybackRequiresUserGesture = true
@@ -487,15 +556,17 @@ class MainActivity : AppCompatActivity() {
             safeBrowsingEnabled = true
             useWideViewPort = true; loadWithOverviewMode = true
         }
-        val cm = profile?.let { ProfileStore.getInstance().getProfile(it)?.cookieManager } ?: CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(w, mode == Mode.NORMAL)
+        try {
+            profileCookies.setAcceptCookie(true)
+            profileCookies.setAcceptThirdPartyCookies(w, mode == Mode.NORMAL)
+        } catch (_: Exception) {
+            w.destroy(); toast("Профиль недоступен. Вкладка не открыта."); return null
+        }
         if (mode != Mode.NORMAL) w.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
 
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
-                val s = r.url.scheme
-                return !(s == "http" || s == "https")
+                return safeWebUrl(r.url.toString()) == null
             }
 
             override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
@@ -506,8 +577,11 @@ class MainActivity : AppCompatActivity() {
                 return null
             }
 
+            override fun onReceivedSslError(v: WebView?, handler: SslErrorHandler?, error: SslError?) { handler?.cancel() }
+
             override fun onPageStarted(v: WebView, u: String?, f: Bitmap?) {
                 val t = tabOf(v) ?: return
+                if (fileTab === t) { fileCb?.onReceiveValue(null); fileCb = null; fileTab = null; fileUrl = null }
                 t.url = u ?: ""
                 if (t === cur) refreshChrome()
             }
@@ -530,54 +604,54 @@ class MainActivity : AppCompatActivity() {
 
             override fun onReceivedTitle(v: WebView?, title: String?) { tabOf(v)?.title = title ?: "" }
 
-            override fun onCreateWindow(v: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
-                val src = tabOf(v) ?: return false
-                val msg = resultMsg ?: return false
-                val transport = msg.obj as? WebView.WebViewTransport ?: return false
-                if (src.mode == Mode.ULTRA && prefs.getBoolean("ultraNewEnv", true)) {
-                    // Ссылка из Ultra открывается в НОВОЙ изолированной среде: ловим адрес и открываем отдельную вкладку
-                    val tmp = WebView(this@MainActivity)
-                    var done = false
-                    val grab = { u: String ->
-                        if (!done && (u.startsWith("http://") || u.startsWith("https://"))) {
-                            done = true
-                            handler.post { openTab(Mode.ULTRA, u); tmp.destroy() }
-                        }
-                    }
-                    tmp.webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(w: WebView, r: WebResourceRequest): Boolean { grab(r.url.toString()); return true }
-                        override fun onPageStarted(w: WebView, u: String?, f: Bitmap?) { u?.let { grab(it) } }
-                    }
-                    transport.webView = tmp
-                    msg.sendToTarget()
-                    return true
-                }
-                val nt = openTab(src.mode, null, src.env, activate = true, load = false) ?: return false
-                transport.webView = nt.web
-                msg.sendToTarget()
-                return true
-            }
+            // Reject site-created popup windows (including untrusted temporary
+            // default-profile WebViews). Explicit long-press links preserve mode.
+            override fun onCreateWindow(v: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?) = false
 
             override fun onShowFileChooser(v: WebView?, cb: ValueCallback<Array<Uri>>?, p: FileChooserParams?): Boolean {
-                val intent = p?.createIntent() ?: return false
-                fileCb?.onReceiveValue(null)
-                fileCb = cb
-                return try { filePicker.launch(intent); true } catch (e: Exception) { fileCb = null; false }
+                val src = tabOf(v)
+                val url = safeWebUrl(v?.url)
+                if (src == null || src !== cur || src.mode != Mode.NORMAL || url == null ||
+                    Uri.parse(url).scheme != "https" || filePickerInFlight || cb == null) {
+                    cb?.onReceiveValue(null); return true
+                }
+                val intent = p?.createIntent() ?: run { cb.onReceiveValue(null); return true }
+                fileCb = cb; fileTab = src; fileUrl = url; filePickerInFlight = true
+                return try { filePicker.launch(intent); true } catch (e: Exception) {
+                    fileCb?.onReceiveValue(null); fileCb = null; fileTab = null; fileUrl = null; filePickerInFlight = false
+                    true
+                }
             }
             // onPermissionRequest не переопределён: камера, микрофон и геолокация сайтам запрещены
         }
 
         w.setDownloadListener { url, ua, cd, mime, _ ->
-            if (mode == Mode.NORMAL) {
-                val r = DownloadManager.Request(Uri.parse(url))
-                r.setMimeType(mime)
-                r.addRequestHeader("User-Agent", ua)
-                CookieManager.getInstance().getCookie(url)?.let { r.addRequestHeader("Cookie", it) }
-                r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(url, cd, mime))
-                (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(r)
-                toast("Загрузка началась")
-            } else toast("В режимах Инкогнито и Ultra загрузки отключены ради изоляции")
+            val src = tabOf(w)
+            val actual = safeWebUrl(url)
+            val page = safeWebUrl(w.url)
+            if (src == null || src !== cur || mode != Mode.NORMAL || actual == null || page == null ||
+                Uri.parse(actual).scheme != "https" || Uri.parse(page).scheme != "https" || downloadPrompt || downloadRunning || pendingDownload != null) {
+                toast("Загрузка недоступна в этой вкладке")
+            } else {
+                val file = URLUtil.guessFileName(actual, cd, mime).substringAfterLast('/').substringAfterLast('\\')
+                    .replace(Regex("[\\p{Cntrl}<>:\"/\\\\|?*]"), "_").take(120).ifBlank { "download" }
+                downloadPrompt = true
+                AlertDialog.Builder(this).setTitle("Скачать файл?")
+                    .setMessage("${Uri.parse(actual).host} — $file\nВыберите файл назначения. До 256 МБ; только HTTPS, без cookie и переходов на другой сайт.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Скачать") { _, _ ->
+                        if (cur !== src || src.web.url != page || !tabs.contains(src)) return@setPositiveButton
+                        try {
+                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = mime?.takeIf { it.matches(Regex("^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$")) } ?: "application/octet-stream"
+                                putExtra(Intent.EXTRA_TITLE, file)
+                            }
+                            pendingDownload = DownloadChoice(src.id, page, actual, file)
+                            downloadPicker.launch(intent)
+                        } catch (_: Exception) { pendingDownload = null; toast("Не удалось начать загрузку") }
+                    }.setOnDismissListener { downloadPrompt = false }.show()
+            }
         }
 
         w.setOnLongClickListener { v ->
@@ -587,67 +661,86 @@ class MainActivity : AppCompatActivity() {
                 AlertDialog.Builder(this).setItems(arrayOf("Открыть в новой вкладке", "Копировать ссылку")) { _, i ->
                     if (i == 0) {
                         val src = tabOf(v)
-                        if (src?.mode == Mode.ULTRA && prefs.getBoolean("ultraNewEnv", true)) openTab(Mode.ULTRA, u)
-                        else openTab(src?.mode ?: Mode.NORMAL, u, src?.env)
+                        if (src == null || src !== cur || safeWebUrl(u) == null) return@setItems
+                        if (src.mode == Mode.ULTRA && ultraNewEnv()) openTab(Mode.ULTRA, u)
+                        else openTab(src.mode, u, src.env)
                     } else (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("url", u))
                 }.show()
                 true
             } else false
         }
 
-        // мост для менеджера паролей
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) && vault != null
-        ) {
-            WebViewCompat.addWebMessageListener(w, "novaBridge", setOf("*")) { view, message, origin, isMain, reply ->
-                if (isMain) onBridge(view, message.data, origin, reply)
-            }
-            WebViewCompat.addDocumentStartJavaScript(w, PW_JS, setOf("*"))
-        }
+        // No JavaScript bridge or injected password capture/fill on web pages.
         return w
     }
 
     private fun blocked(h: String?) = h != null && TRACKERS.any { h == it || h.endsWith(".$it") }
 
-    private fun wipeProfile(name: String) {
-        try {
+    private fun wipeProfile(name: String): Boolean {
+        if (!name.matches(Regex("^(incog|ultra)_[0-9a-f]{12}$"))) return false
+        return try {
             val ps = ProfileStore.getInstance()
-            ps.getProfile(name)?.let { it.cookieManager.removeAllCookies(null); it.webStorage.deleteAllData() }
-            ps.deleteProfile(name)
-        } catch (e: Exception) { /* профиль ещё используется: данные уже очищены */ }
+            if (!ps.allProfileNames.contains(name)) true else ps.deleteProfile(name)
+        } catch (_: Exception) { false }
     }
 
     private fun wipeIncognito() {
-        incogProfile?.let { if (multi) wipeProfile(it) }
+        incogProfile?.let { if (multi && !wipeProfile(it)) toast("Очистка временной среды отложена до следующего запуска") }
         incogProfile = null
     }
 
     private fun cleanupProfiles() {
         if (!multi) return
-        try { ProfileStore.getInstance().allProfileNames.filter { it.startsWith("incog_") }.forEach { wipeProfile(it) } } catch (e: Exception) { /* ignore */ }
+        try {
+            val failed = ProfileStore.getInstance().allProfileNames.filter { it.startsWith("incog_") }.count { !wipeProfile(it) }
+            if (failed > 0) toast("Не удалось очистить несколько старых временных сред")
+            // AndroidX refuses to delete a profile loaded in this process.
+            // Retry only previously user-confirmed Ultra removals before any tabs load.
+            if (envsWritable && cleanupWritable) {
+                val done = pendingUltraCleanup.filter { id -> envs.any { it.id == id } && wipeProfile("ultra_" + id) }.toSet()
+                if (done.isNotEmpty()) {
+                    val remaining=pendingUltraCleanup-done
+                    if (saveEnvs(envs.filter { it.id !in done }, pending=remaining)) {
+                        pendingUltraCleanup.removeAll(done)
+                        envs.removeAll { it.id in done }
+                        done.forEach { envRecords.remove(it) }
+                    } else toast("Данные сайтов очищены, но изменение списка сред не подтверждено")
+                }
+            }
+        } catch (_: Exception) { toast("Проверка временных сред недоступна") }
     }
 
     /* ============================ среды Ultra ============================ */
 
+    private fun readPreference(key: String): String? = try { prefs.getString(key, "[]") } catch (_: Exception) { null }
+
     private fun loadEnvs() {
-        envs.clear()
-        val a = JSONArray(prefs.getString("envs", "[]"))
-        for (i in 0 until a.length()) a.getJSONObject(i).let { envs.add(Env(it.getString("id"), it.getString("name"), it.getInt("color"))) }
+        val parsed=LegacyState.envs(readPreference("envs"))
+        envsWritable=parsed.complete
+        envs.clear();envRecords.clear()
+        parsed.entries.forEach { r -> envs.add(Env(r.id,r.name,r.color));envRecords[r.id]=r.original }
     }
 
-    private fun saveEnvs() {
-        val a = JSONArray()
-        envs.forEach { a.put(JSONObject().put("id", it.id).put("name", it.name).put("color", it.color)) }
-        prefs.edit().putString("envs", a.toString()).apply()
+    private fun saveEnvs(next: List<Env>, sequence: Int? = null, pending: Set<String>? = null): Boolean {
+        if (!envsWritable || next.size>1000 || (pending != null && !cleanupWritable)) return false
+        return try {
+            val a=JSONArray()
+            next.forEach { e -> a.put(JSONObject(envRecords[e.id]?.toString() ?: "{}").put("id",e.id).put("name",e.name).put("color",e.color)) }
+            val edit=prefs.edit().putString("envs",a.toString())
+            if(sequence!=null)edit.putInt("envSeq",sequence)
+            if(pending!=null)edit.putStringSet("pendingUltraCleanup",pending)
+            if(edit.commit())true else {envsWritable=false;cleanupWritable=false;false}
+        } catch (_: Exception) {envsWritable=false;cleanupWritable=false;false}
     }
 
-    private fun newEnv(): Env {
-        val n = (envs.mapNotNull { Regex("(\\d+)$").find(it.name)?.value?.toIntOrNull() }.maxOrNull() ?: 0) + 1
-        val seqNo = prefs.getInt("envSeq", 0)
-        prefs.edit().putInt("envSeq", seqNo + 1).apply()
-        val e = Env(UUID.randomUUID().toString().replace("-", "").take(12), "Среда $n", ENV_COLORS[seqNo % ENV_COLORS.size])
-        envs.add(e); saveEnvs()
-        return e
+    private fun newEnv(): Env? {
+        if (!envsWritable || !cleanupWritable || envs.size>=1000) {toast("Создание среды недоступно: существующие данные не изменены");return null}
+        val oldMax=envs.mapNotNull { Regex("(\\d+)$").find(it.name)?.value?.toIntOrNull() }.filter { it>=0&&it<Int.MAX_VALUE }.maxOrNull() ?: 0
+        val seqNo=try {prefs.getInt("envSeq",0)} catch (_:Exception){-1}
+        if(seqNo<0||seqNo==Int.MAX_VALUE){toast("Не удалось проверить счётчик сред");return null}
+        val e=Env(UUID.randomUUID().toString().replace("-", "").take(12),"Среда ${oldMax+1}",ENV_COLORS[seqNo%ENV_COLORS.size])
+        if(envs.any{it.id==e.id}||!saveEnvs(envs+e,sequence=seqNo+1)){toast("Не удалось сохранить среду");return null}
+        envs.add(e);return e
     }
 
     private fun envsDialog() {
@@ -656,7 +749,7 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Закрыть", null)
         if (envs.isEmpty()) b.setMessage("Пока нет сред. Каждая среда хранит свои входы и данные отдельно. Закрытие вкладки не удаляет среду.")
         else {
-            val labels = envs.map { e -> val n = tabs.count { it.env?.id == e.id }; "● ${e.name}" + if (n > 0) "  (открыта: $n)" else "" }.toTypedArray()
+            val labels = envs.map { e -> val n = tabs.count { it.env?.id == e.id }; "● ${e.name}" + if (e.id in pendingUltraCleanup) " (ожидает очистки)" else if (n > 0) "  (открыта: $n)" else "" }.toTypedArray()
             b.setItems(labels) { _, i -> envActions(envs[i]) }
         }
         b.show()
@@ -666,13 +759,25 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle(e.name).setItems(arrayOf("Открыть", "Переименовать", "Удалить полностью")) { _, i ->
             when (i) {
                 0 -> tabs.firstOrNull { it.env?.id == e.id }?.let { select(it) } ?: openTab(Mode.ULTRA, null, e)
-                1 -> askText("Название среды", e.name) { if (it.isNotBlank()) { e.name = it.trim().take(40); saveEnvs(); refreshChrome() } }
+                1 -> askText("Название среды", e.name) { if (it.isNotBlank()) {
+                    val next=Env(e.id,it.trim().take(40),e.color)
+                    if(saveEnvs(envs.map { item -> if(item===e) next else item })){e.name=next.name;refreshChrome()}
+                    else toast("Не удалось сохранить имя среды")
+                } }
                 2 -> AlertDialog.Builder(this).setTitle("Удалить «${e.name}»?")
-                    .setMessage("Будут стёрты cookie, входы, кэш и все данные этой среды. Это нельзя отменить.")
+                    .setMessage("Будут очищены cookie, входы и данные сайтов этой среды. Сохранённые пароли останутся. Если среда уже загружена, очистка произойдёт при следующем запуске.")
                     .setPositiveButton("Удалить") { _, _ ->
+                        if(!envsWritable||!cleanupWritable||envs.none{it===e}){toast("Изменение среды недоступно");return@setPositiveButton}
+                        // Persist the exact explicit request before removal. A failed commit leaves its disk state unconfirmed; never start the current-process clear in that case.
+                        val queued=pendingUltraCleanup+e.id
+                        if(!saveEnvs(envs,pending=queued)){toast("Не удалось подтвердить сохранение запроса. Очистка сейчас не запущена; проверьте после перезапуска.");return@setPositiveButton}
+                        pendingUltraCleanup.add(e.id)
                         tabs.filter { it.env?.id == e.id }.forEach { closeTab(it) }
-                        wipeProfile("ultra_" + e.id)
-                        envs.remove(e); saveEnvs(); toast("Среда удалена")
+                        if (wipeProfile("ultra_" + e.id)) {
+                            if(saveEnvs(envs.filter{it!==e},pending=pendingUltraCleanup-e.id)){
+                                envs.remove(e);envRecords.remove(e.id);pendingUltraCleanup.remove(e.id);toast("Данные среды очищены")
+                            } else toast("Данные сайтов очищены, но удаление среды не сохранено")
+                        } else toast("Очистка этой среды будет повторена при следующем запуске")
                     }.setNegativeButton("Отмена", null).show()
             }
         }.show()
@@ -686,82 +791,102 @@ class MainActivity : AppCompatActivity() {
 
     /* ============================ сессия и история ============================ */
 
-    private fun saveSession() {
+    private fun saveSession(replace: Boolean = false): Boolean {
+        if(!sessionWritable&&!replace)return false
         val a = JSONArray()
         var active = 0
         var n = 0
         for (t in tabs) {
             if (t.mode == Mode.INCOGNITO) continue
             if (t === cur) active = n
-            a.put(JSONObject().put("m", t.mode.name).put("e", t.env?.id ?: "").put("u", if (isStart(t.url)) "" else t.url))
+            val u=if(isStart(t.url)) "" else safeWebUrl(t.url).orEmpty()
+            a.put(JSONObject().put("m", t.mode.name).put("e", t.env?.id ?: "").put("u", u))
             n++
         }
-        prefs.edit().putString("session", a.toString()).putInt("sessionActive", active).apply()
+        val edit=prefs.edit().putString("session",a.toString()).putInt("sessionActive",active)
+        return try {
+            if(replace){val ok=edit.commit();sessionWritable=ok;ok}else{edit.apply();true}
+        } catch(_:Exception){sessionWritable=false;false}
     }
 
     private fun restoreSession() {
-        val opened = mutableListOf<Tab>()
-        try {
-            val a = JSONArray(prefs.getString("session", "[]"))
-            for (i in 0 until a.length()) {
-                val o = a.getJSONObject(i)
-                val mode = Mode.valueOf(o.getString("m"))
-                val u = o.optString("u").ifEmpty { null }
-                var env: Env? = null
-                if (mode == Mode.ULTRA) {
-                    env = envs.firstOrNull { it.id == o.optString("e") }
-                    if (env == null) continue
-                }
-                openTab(mode, u, env, activate = false)?.let { opened.add(it) }
-            }
-        } catch (e: Exception) { /* повреждённая сессия: начнём с нуля */ }
-        if (opened.isEmpty()) openTab(Mode.NORMAL)
-        else select(opened[minOf(prefs.getInt("sessionActive", 0), opened.size - 1)])
+        val selected=try{prefs.getInt("sessionActive",0)}catch(_:Exception){-1}
+        val snapshot=LegacyState.session(readPreference("session"),envs.map{it.id}.toSet(),selected,::safeWebUrl)
+        val opened=mutableListOf<Pair<Int,Tab>>()
+        sessionWritable=snapshot.complete
+        for(it in snapshot.entries){
+            val mode=if(it.mode=="ULTRA")Mode.ULTRA else Mode.NORMAL
+            val env=envs.firstOrNull{e->e.id==it.env}
+            val tab=openTab(mode,it.url,env,activate=false)
+            if(tab!=null)opened.add(it.source to tab)else sessionWritable=false
+        }
+        if(opened.isEmpty())openTab(Mode.NORMAL)
+        else select((opened.firstOrNull{it.first==selected}?:opened.first()).second)
+        if(!sessionWritable)toast("Исходный список вкладок сохранён. Заменить его можно в настройках.")
+    }
+
+    private fun readHistory(): LegacyState.Result<JSONObject> {
+        val parsed=LegacyState.history(readPreference("history"),::safeWebUrl)
+        if(!parsed.complete)historyWritable=false
+        return parsed
     }
 
     private fun addHistory(t: Tab) {
-        val a = JSONArray(prefs.getString("history", "[]"))
-        if (a.length() > 0 && a.getJSONObject(a.length() - 1).getString("u") == t.url) return
-        a.put(JSONObject().put("t", t.title.ifEmpty { t.url }).put("u", t.url))
-        val out = JSONArray()
-        for (i in maxOf(0, a.length() - 200) until a.length()) out.put(a.get(i))
-        prefs.edit().putString("history", out.toString()).apply()
+        if(!historyWritable||safeWebUrl(t.url)==null)return
+        val parsed=readHistory()
+        if(!historyWritable)return
+        val items=parsed.entries
+        if(items.lastOrNull()?.optString("u")==t.url)return
+        val out=JSONArray()
+        items.takeLast(199).forEach{out.put(it)}
+        out.put(JSONObject().put("t",t.title.ifEmpty{t.url}.take(8192)).put("u",t.url))
+        try{prefs.edit().putString("history",out.toString()).apply()}catch(_:Exception){historyWritable=false}
     }
 
     private fun historyDialog() {
-        val a = JSONArray(prefs.getString("history", "[]"))
-        val items = (a.length() - 1 downTo 0).map { a.getJSONObject(it) }
-        val b = AlertDialog.Builder(this).setTitle("История (обычный режим)")
-            .setNegativeButton("Закрыть", null)
-            .setNeutralButton("Очистить") { _, _ -> prefs.edit().remove("history").apply(); toast("История очищена") }
-        if (items.isEmpty()) b.setMessage("Пока пусто. В режимах Инкогнито и Ultra история не ведётся.")
-        else b.setItems(items.map { it.getString("t") }.toTypedArray()) { _, i ->
-            val u = items[i].getString("u")
-            if (cur?.mode == Mode.NORMAL) cur?.web?.loadUrl(u) else openTab(Mode.NORMAL, u)
+        val items=readHistory().entries.asReversed()
+        val b=AlertDialog.Builder(this).setTitle("История (обычный режим)")
+            .setNegativeButton("Закрыть",null)
+            .setNeutralButton("Очистить") { _, _ ->
+                AlertDialog.Builder(this).setTitle("Очистить историю?")
+                    .setMessage("Сохранённая история будет удалена; данные сайтов не изменятся.")
+                    .setNegativeButton("Отмена",null).setPositiveButton("Очистить") { _, _ ->
+                        val ok=try{prefs.edit().remove("history").commit()}catch(_:Exception){false}
+                        historyWritable=ok;toast(if(ok)"История очищена"else"Не удалось подтвердить очистку истории")
+                    }.show()
+            }
+        if(!historyWritable)b.setMessage("Исходная история сохранена. Автоматическая запись отключена до явного удаления истории.")
+        else if(items.isEmpty())b.setMessage("Пока пусто. В режимах Инкогнито и Ultra история не ведётся.")
+        else b.setItems(items.map{it.getString("t")}.toTypedArray()){_,i->
+            val u=safeWebUrl(items[i].getString("u"))?:return@setItems
+            if(cur?.mode==Mode.NORMAL)cur?.web?.loadUrl(u)else openTab(Mode.NORMAL,u)
         }
         b.show()
     }
 
     private fun settingsDialog() {
-        val eng = ENGINES[prefs.getString("engine", "google")]?.first ?: "Google"
-        val envOn = prefs.getBoolean("ultraNewEnv", true)
-        AlertDialog.Builder(this).setTitle("Настройки").setItems(arrayOf(
-            "Поиск: $eng",
-            "Ссылки из Ultra в новой среде: ${if (envOn) "да" else "нет"}",
-            "Nova 0.1.0"
-        )) { _, i ->
+        val eng = ENGINES.getValue(engineKey()).first
+        val envOn = ultraNewEnv()
+        val options=mutableListOf("Поиск: $eng","Ссылки из Ultra в новой среде: ${if (envOn) "да" else "нет"}","TimurBrowser 0.1.0")
+        if(!sessionWritable)options.add("Сохранить текущие вкладки вместо старых")
+        AlertDialog.Builder(this).setTitle("Настройки").setItems(options.toTypedArray()) { _, i ->
             when (i) {
                 0 -> {
                     val keys = ENGINES.keys.toList()
                     AlertDialog.Builder(this).setTitle("Поисковая система")
-                        .setSingleChoiceItems(ENGINES.values.map { it.first }.toTypedArray(), keys.indexOf(prefs.getString("engine", "google"))) { d, k ->
-                            prefs.edit().putString("engine", keys[k]).apply(); d.dismiss()
+                        .setSingleChoiceItems(ENGINES.values.map { it.first }.toTypedArray(), keys.indexOf(engineKey())) { d, k ->
+                            prefs.edit().putString("engine", keys[k]).apply(); cur?.let{if(isStart(it.url))it.web.loadUrl(startUrl(it.mode))}; d.dismiss()
                         }.show()
                 }
                 1 -> {
                     prefs.edit().putBoolean("ultraNewEnv", !envOn).apply()
-                    toast(if (!envOn) "Ссылки из Ultra откроются в новой среде" else "Ссылки из Ultra откроются в той же среде (нужно для входа через всплывающие окна)")
+                    toast(if (!envOn) "Ссылки из Ultra откроются в новой среде" else "Выбранные ссылки из Ultra откроются в той же среде")
                 }
+                3 -> AlertDialog.Builder(this).setTitle("Заменить старую сессию?")
+                    .setMessage("Текущие вкладки заменят старый список. Данные сайтов, история и пароли не очищаются.")
+                    .setNegativeButton("Отмена",null).setPositiveButton("Заменить") { _, _ ->
+                        toast(if(saveSession(replace=true))"Текущая сессия сохранена"else"Не удалось сохранить сессию")
+                    }.show()
             }
         }.setNegativeButton("Закрыть", null).show()
     }
@@ -787,9 +912,27 @@ class MainActivity : AppCompatActivity() {
 
     /* ============================ менеджер паролей ============================ */
 
-    private fun unlocked() = SystemClock.elapsedRealtime() < unlockedUntil
+    private fun unlocked() = activityActive && SystemClock.elapsedRealtime() < unlockedUntil
+
+    private fun closeVaultDialog() {
+        handler.removeCallbacks(vaultExpiry)
+        val dialog=vaultDialog;vaultDialog=null;dialog?.dismiss()
+        vaultVisible=false;updateSecure()
+    }
+
+    private fun showVaultDialog(dialog: AlertDialog) {
+        if(!unlocked()||isFinishing||isDestroyed){closeVaultDialog();return}
+        handler.removeCallbacks(vaultExpiry)
+        vaultDialog=dialog;vaultVisible=true;updateSecure()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setOnShowListener { dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+        dialog.setOnDismissListener { if(vaultDialog===dialog){vaultDialog=null;vaultVisible=false;handler.removeCallbacks(vaultExpiry);updateSecure()} }
+        try{dialog.show();handler.postDelayed(vaultExpiry,maxOf(0L,unlockedUntil-SystemClock.elapsedRealtime()))}
+        catch(_:Exception){closeVaultDialog()}
+    }
 
     private fun auth(reason: String, ok: () -> Unit) {
+        if(!activityActive||isFinishing||isDestroyed)return
         if (unlocked()) { ok(); return }
         val types = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
         if (BiometricManager.from(this).canAuthenticate(types) != BiometricManager.BIOMETRIC_SUCCESS) {
@@ -798,96 +941,53 @@ class MainActivity : AppCompatActivity() {
         }
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                if(!activityActive||isFinishing||isDestroyed)return
                 unlockedUntil = SystemClock.elapsedRealtime() + 5 * 60 * 1000
                 ok()
             }
         })
         prompt.authenticate(
-            BiometricPrompt.PromptInfo.Builder().setTitle("Nova").setSubtitle(reason).setAllowedAuthenticators(types).build()
+            BiometricPrompt.PromptInfo.Builder().setTitle("TimurBrowser").setSubtitle(reason).setAllowedAuthenticators(types).build()
         )
     }
 
-    private fun creds() = JSONArray(vault?.getString("e", "[]") ?: "[]")
-
-    private fun originStr(u: Uri) = "${u.scheme}://${u.host}" + if (u.port != -1) ":${u.port}" else ""
+    private fun creds(): JSONArray? = try { LegacyState.credentials(vault?.getString("e", "[]")) } catch (_:Exception){null}
 
     private fun hostOf(o: String) = Uri.parse(o).host ?: o
 
-    private fun findCred(o: String): JSONObject? {
-        val a = creds()
-        var best: JSONObject? = null
-        for (i in 0 until a.length()) {
-            val x = a.getJSONObject(i)
-            if (x.getString("o") == o && (best == null || x.getLong("ts") > best.getLong("ts"))) best = x
-        }
-        return best
-    }
-
-    private fun saveCred(o: String, u: String, p: String) {
-        val a = creds()
-        val out = JSONArray()
-        var found = false
-        for (i in 0 until a.length()) {
-            val x = a.getJSONObject(i)
-            if (x.getString("o") == o && x.getString("u") == u) { x.put("p", p).put("ts", System.currentTimeMillis()); found = true }
-            out.put(x)
-        }
-        if (!found) out.put(JSONObject().put("id", UUID.randomUUID().toString()).put("o", o).put("u", u).put("p", p).put("ts", System.currentTimeMillis()))
-        vault?.edit()?.putString("e", out.toString())?.apply()
-    }
-
-    private fun removeCred(id: String) {
-        val a = creds()
-        val out = JSONArray()
-        for (i in 0 until a.length()) if (a.getJSONObject(i).getString("id") != id) out.put(a.get(i))
-        vault?.edit()?.putString("e", out.toString())?.apply()
-    }
-
-    private fun onBridge(v: WebView, data: String?, origin: Uri, reply: JavaScriptReplyProxy) {
-        val t = tabOf(v) ?: return
-        if (origin.scheme != "https" && origin.host != "localhost") return
-        val o = originStr(origin)
-        val j = try { JSONObject(data ?: return) } catch (e: Exception) { return }
-        when (j.optString("t")) {
-            "submit" -> {
-                if (t.mode == Mode.INCOGNITO) return
-                val u = j.optString("u"); val p = j.optString("p")
-                if (p.isEmpty()) return
-                val ex = creds().let { a -> (0 until a.length()).map { a.getJSONObject(it) }.firstOrNull { it.getString("o") == o && it.getString("u") == u } }
-                if (ex != null && ex.getString("p") == p) return
-                val upd = ex != null
-                showBar("${if (upd) "Обновить" else "Сохранить"} пароль для ${hostOf(o)}?", if (upd) "Обновить" else "Сохранить") {
-                    auth("Сохранить пароль") { saveCred(o, u, p); toast("Пароль сохранён") }
-                }
-            }
-            "need" -> {
-                val c = findCred(o) ?: return
-                val send = {
-                    try { reply.postMessage(JSONObject().put("t", "fill").put("u", c.getString("u")).put("p", c.getString("p")).toString()) }
-                    catch (e: Exception) { /* страница уже ушла */ }
-                }
-                if (unlocked()) send() else showBar("Есть сохранённый пароль для ${hostOf(o)}", "Заполнить") { auth("Заполнить пароль") { send() } }
-            }
-        }
+    private fun removeCred(id: String): Boolean {
+        if(!unlocked())return false
+        val a=creds()?:return false
+        val out=JSONArray();var found=false
+        for(i in 0 until a.length())if(a.getJSONObject(i).getString("id")!=id)out.put(a.get(i))else found=true
+        return found && (try {vault?.edit()?.putString("e",out.toString())?.commit()==true}catch(_:Exception){false})
     }
 
     private fun passwordsDialog() {
         if (vault == null) { toast("Защищённое хранилище недоступно на этом устройстве"); return }
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        auth("Открыть менеджер паролей") {
-            val a = creds()
+        auth("Открыть существующие записи") {
+            val a = creds() ?: run {toast("Не удалось проверить сохранённые записи; они не изменены");return@auth}
             val items = (0 until a.length()).map { a.getJSONObject(it) }
-            val b = AlertDialog.Builder(this).setTitle("Пароли").setNegativeButton("Закрыть", null)
-                .setOnDismissListener { updateSecure() }
-            if (items.isEmpty()) b.setMessage("Сохранённых паролей нет. В режиме Инкогнито пароли не сохраняются.")
+            val b = AlertDialog.Builder(this).setTitle("Сохранённые пароли (автозаполнение выключено)").setNegativeButton("Закрыть", null)
+
+            if (items.isEmpty()) b.setMessage("Сохранённых паролей нет. Автосохранение и автозаполнение временно отключены.")
             else b.setItems(items.map { "${hostOf(it.getString("o"))} — ${it.getString("u").ifEmpty { "без имени" }}" }.toTypedArray()) { _, i ->
                 val x = items[i]
-                AlertDialog.Builder(this).setTitle(hostOf(x.getString("o"))).setItems(arrayOf("Показать пароль", "Удалить")) { _, k ->
-                    if (k == 0) AlertDialog.Builder(this).setTitle(x.getString("u")).setMessage(x.getString("p")).setPositiveButton("Закрыть", null).show()
-                    else { removeCred(x.getString("id")); toast("Удалено") }
-                }.show()
+                // The list dialog dismisses before this child opens, so
+                // reassert protection in onShow, and keep it through reveal.
+                val choice = AlertDialog.Builder(this).setTitle(hostOf(x.getString("o"))).setItems(arrayOf("Показать пароль", "Удалить")) { _, k ->
+                    val child = if (k == 0) AlertDialog.Builder(this).setTitle(x.getString("u"))
+                        .setMessage(x.getString("p")).setPositiveButton("Закрыть", null)
+                    else AlertDialog.Builder(this).setTitle("Удалить сохранённую запись?")
+                        .setNegativeButton("Отмена", null).setPositiveButton("Удалить") { _, _ ->
+                            toast(if(removeCred(x.getString("id")))"Удалено"else"Не удалось подтвердить удаление")
+                        }
+                    showVaultDialog(child.create())
+                }.create()
+                showVaultDialog(choice)
+
             }
-            b.show()
+            showVaultDialog(b.create())
         }
     }
 }
