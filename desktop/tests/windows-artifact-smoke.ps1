@@ -110,9 +110,14 @@ function Find-OwnedWindow([Diagnostics.Process]$Launcher) {
   $Launcher.Refresh()
   if ($Launcher.HasExited) { throw "Packaged process exited before startup: $($Launcher.ExitCode)." }
   if ($Mode -eq 'installed') {
-    if ($Launcher.Path -ine $installedExe) { throw 'Installed process identity did not match the tested artifact.' }
-    if ($Launcher.MainWindowHandle -ne [IntPtr]::Zero) { return $Launcher }
-    return $null
+    # Start-Process can return before the native main module/window exists,
+    # particularly on the second launch. No native identity is accepted until
+    # a real window and nonempty verified executable path both exist.
+    if ($Launcher.MainWindowHandle -eq [IntPtr]::Zero) { return $null }
+    $observedPath = $Launcher.Path
+    if ([string]::IsNullOrWhiteSpace($observedPath)) { return $null }
+    if ($observedPath -ine $installedExe) { throw 'Installed process identity did not match the tested artifact.' }
+    return $Launcher
   }
   # electron-builder portable.nsi uses ExecWait and an extracted program under
   # its private TEMP directory. Accept only the wrapper's direct child, never a
