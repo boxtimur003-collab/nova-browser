@@ -165,12 +165,20 @@ function Wait-LocalTabs([Diagnostics.Process]$Process, [int]$Expected) {
 }
 function Close-OwnedWindow([Diagnostics.Process]$Process, [Diagnostics.Process]$Launcher) {
   $Process.Refresh()
-  if ($Process.HasExited -or -not $Process.CloseMainWindow()) { throw 'Could not close the verified native browser window normally.' }
+  if ($Process.HasExited) { throw 'Owned browser exited before normal close.' }
+  # Keep the existing .NET Process object's native handle open while the
+  # identified process is alive. Get-Process alone can leave ExitCode empty
+  # after a short-lived portable child exits; never accept missing evidence.
+  if ($Process.Handle -eq [IntPtr]::Zero) { throw 'Owned browser process handle unavailable.' }
+  if ($Mode -eq 'portable' -and $Launcher.Handle -eq [IntPtr]::Zero) { throw 'Portable wrapper process handle unavailable.' }
+  if (-not $Process.CloseMainWindow()) { throw 'Could not close the verified native browser window normally.' }
   if (-not $Process.WaitForExit(30000)) { throw 'Native browser process did not exit after normal window close.' }
-  if ($Process.ExitCode -ne 0) { throw "Native browser returned exit code $($Process.ExitCode)." }
+  $exitCode = $Process.ExitCode
+  if ($exitCode -isnot [int] -or $exitCode -ne 0) { throw "Native browser returned missing or nonzero exit code: $exitCode." }
   if ($Mode -eq 'portable') {
     if (-not $Launcher.WaitForExit(30000)) { throw 'Portable launcher did not exit after browser close.' }
-    if ($Launcher.ExitCode -ne 0) { throw "Portable launch returned exit code $($Launcher.ExitCode)." }
+    $wrapperExitCode = $Launcher.ExitCode
+    if ($wrapperExitCode -isnot [int] -or $wrapperExitCode -ne 0) { throw "Portable wrapper returned missing or nonzero exit code: $wrapperExitCode." }
   }
   # Electron sub-processes can exit just after the main process. Do not kill
   # them or report successful teardown until the isolated runner has none.
