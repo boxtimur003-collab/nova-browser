@@ -5,7 +5,8 @@
 param(
   [Parameter(Mandatory = $true)]
   [ValidateSet('installed', 'portable')][string]$Mode,
-  [Parameter(Mandatory = $true)][string]$ArtifactDirectory
+  [Parameter(Mandatory = $true)][string]$ArtifactDirectory,
+  [ValidateSet('fresh', 'legacy-nova', 'legacy-package')][string]$ProfileMode = 'fresh'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -13,6 +14,9 @@ Set-StrictMode -Version Latest
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:RUNNER_OS -cne 'Windows' -or [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
   throw 'Windows QA runs only on a fresh GitHub-hosted Windows runner.'
+}
+if ($ProfileMode -ne 'fresh' -and $Mode -ne 'installed') {
+  throw 'Synthetic legacy profile tests require the installed candidate on a fresh runner.'
 }
 function Is-ChildPath([string]$Path, [string]$Parent) {
   $full = [IO.Path]::GetFullPath($Path)
@@ -47,6 +51,79 @@ function Assert-NoProfile {
       if ($null -ne $item) { throw 'A pre-existing browser profile is present; refusing to launch.' }
     }
   }
+}
+
+# This fixture never reads or moves any old user profile. The two fixed aliases
+# must both be absent on a disposable runner before writing our own fake data.
+# The encrypted-looking string is inert synthetic text, never decrypted or shown.
+function Write-NewFixtureFile([string]$Path, [string]$Text) {
+  $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+  $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+  finally { $stream.Dispose() }
+  [void](Ordinary-File $Path)
+}
+function New-LegacyFixture {
+  Assert-NoProfile
+  $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+  if ([string]::IsNullOrWhiteSpace($parent) -or [string]::IsNullOrWhiteSpace($env:APPDATA) -or
+      [IO.Path]::GetFullPath($parent) -ine [IO.Path]::GetFullPath($env:APPDATA)) {
+    throw 'ApplicationData identity is not unambiguous on this runner.'
+  }
+  $parentItem = Get-Item -LiteralPath $parent -Force -ErrorAction Stop
+  if (-not $parentItem.PSIsContainer -or ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Synthetic profile parent must be an ordinary directory.'
+  }
+  $alias = if ($ProfileMode -eq 'legacy-nova') { 'Nova' } else { 'nova-browser' }
+  $otherAlias = if ($alias -eq 'Nova') { 'nova-browser' } else { 'Nova' }
+  $root = Join-Path $parentItem.FullName $alias
+  if (-not (Is-ChildPath $root $parentItem.FullName) -or [IO.Path]::GetDirectoryName($root) -ine $parentItem.FullName) {
+    throw 'Synthetic profile must be the fixed direct child of ApplicationData.'
+  }
+  $rootItem = New-Item -ItemType Directory -Path $root -ErrorAction Stop
+  if (-not $rootItem.PSIsContainer -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Could not create an ordinary synthetic profile.'
+  }
+  $metadata = Join-Path $rootItem.FullName 'nova-data.json'
+  $marker = Join-Path $rootItem.FullName 'timurbrowser-qa-legacy-sentinel.txt'
+  $seed = '{"history":[{"url":"https://fixture.invalid/legacy-history","title":"Synthetic legacy history","ts":123456789}],"envs":[{"id":"0123456789ab","name":"Synthetic environment","color":"#7c5cff","created":123456789,"last":123456790}],"envSeq":1,"pin":null,"vault":{"salt":"00000000000000000000000000000000","items":[{"id":"123456789abc","origin":"https://fixture.invalid","username":"synthetic-only","pw":"c3ludGhldGljLW9ubHk=","fp":"0000000000000000000000000000000000000000000000000000000000000000","ts":123456789,"env":"0123456789ab"}]},"qaLegacyMarker":{"value":"preserve-fixture","number":42}}'
+  Write-NewFixtureFile $metadata $seed
+  Write-NewFixtureFile $marker 'synthetic-only legacy profile marker'
+  $expected = $seed | ConvertFrom-Json
+  $expected.vault.items[0].PSObject.Properties.Remove('fp')
+  $expectedCompact = $expected | ConvertTo-Json -Depth 16 -Compress
+  return [pscustomobject]@{
+    root = $rootItem.FullName
+    metadata = $metadata
+    marker = $marker
+    markerHash = (Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
+    expected = $expectedCompact
+    otherAlias = Join-Path $parentItem.FullName $otherAlias
+  }
+}
+function Assert-LegacyFixture($Fixture) {
+  $root = Get-Item -LiteralPath $Fixture.root -Force -ErrorAction Stop
+  if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Synthetic legacy root changed or was redirected.'
+  }
+  try {
+    $alternative = Get-Item -LiteralPath $Fixture.otherAlias -Force -ErrorAction Stop
+  } catch {
+    if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) { throw }
+    $alternative = $null
+  }
+  if ($null -ne $alternative) { throw 'Unexpected replacement profile was created.' }
+  [void](Ordinary-File $Fixture.metadata)
+  [void](Ordinary-File $Fixture.marker)
+  if ((Get-FileHash -LiteralPath $Fixture.marker -Algorithm SHA256).Hash -ine $Fixture.markerHash) {
+    throw 'Synthetic legacy marker bytes changed.'
+  }
+  $actual = Get-Content -Raw -LiteralPath $Fixture.metadata | ConvertFrom-Json
+  $actualCompact = $actual | ConvertTo-Json -Depth 16 -Compress
+  if ($actualCompact -cne $Fixture.expected) {
+    throw 'Synthetic legacy metadata was not preserved exactly except obsolete verifier removal.'
+  }
+  Write-Host "PASS: $ProfileMode reused existing synthetic alias, preserved history/environment/inert vault metadata and marker; removed only obsolete fingerprint."
 }
 
 $runnerRoot = (Get-Item -LiteralPath $env:RUNNER_TEMP -ErrorAction Stop).FullName
@@ -224,8 +301,12 @@ function Start-TestLaunch([int]$Expected, [bool]$AddTab) {
   }
 }
 
+$legacyFixture = $null
+if ($ProfileMode -ne 'fresh') { $legacyFixture = New-LegacyFixture }
 Start-TestLaunch 1 $true
+if ($null -ne $legacyFixture) { Assert-LegacyFixture $legacyFixture }
 # Reopen the same real installed/portable program and verify the application's
 # own synthetic two-tab checkpoint is restored, not a second hidden instance.
 Start-TestLaunch 2 $false
-Write-Host "PASS: $Mode artifact fresh startup, second local tab, clean exit, relaunch and synthetic two-tab restoration. No release produced."
+if ($null -ne $legacyFixture) { Assert-LegacyFixture $legacyFixture }
+Write-Host "PASS: $Mode / $ProfileMode artifact startup, second local tab, clean exit, relaunch and synthetic two-tab restoration. No release produced."
