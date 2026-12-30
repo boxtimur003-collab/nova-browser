@@ -469,6 +469,9 @@ async function closeTab(id) {
   const i = S.tabs.findIndex((t) => t.id === id);
   if (i < 0) return;
   const t = S.tabs[i];
+  // A keyboard close must not leave the roving tab strip without focus.
+  // Only restore when focus belonged to the ordinary tab that is removed.
+  const closedHadStripFocus=t.mode==='normal'&&document.activeElement?.closest?.('#tabs .tab')?.dataset.id===String(id);
   clearExplicitLoad(t);
   if(F.tab===t)closeFind(false);
   if(S.active===id)reopenContextEpoch++;
@@ -487,8 +490,11 @@ async function closeTab(id) {
     // Keep an intervening user focus/selection and normal closed-tab history.
     if(!replacement&&!S.tabs.length&&!usableFocus(document.activeElement))$('#newtab').focus();
   }
-  else if (S.active === id) activate(S.tabs[Math.min(i, S.tabs.length - 1)].id);
-  else renderTabs();
+  else {
+    if (S.active === id) activate(S.tabs[Math.min(i, S.tabs.length - 1)].id);
+    else renderTabs();
+    if(closedHadStripFocus)$('#tabs .tab.active')?.focus();
+  }
   persist();
 }
 
