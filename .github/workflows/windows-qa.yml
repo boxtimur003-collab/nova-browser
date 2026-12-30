@@ -1,0 +1,220 @@
+name: TimurBrowser Windows QA and gated Windows-only release
+
+# Pull requests can only build and verify temporary QA artifacts. Publication
+# requires an explicit manual dispatch on exact current main, after every
+# native job succeeds. The existing v* workflow is deliberately not used.
+on:
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/windows-qa.yml'
+  workflow_dispatch:
+    inputs:
+      publish_windows:
+        description: 'Publish verified unsigned Windows EXEs only (requires exact main SHA)'
+        type: boolean
+        default: false
+      expected_commit:
+        description: 'Full current main commit SHA for publication; leave blank for QA only'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned Windows QA artifacts
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false' # no signing credentials in this job
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require explicit exact main for a publication request
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_windows
+        shell: powershell
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:EXPECTED_COMMIT -cnotmatch '^[0-9a-f]{40}$' -or
+              $env:EXPECTED_COMMIT -cne $env:GITHUB_SHA) {
+            throw 'Publication request must name this exact main commit.'
+          }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Locked dependencies and unit tests
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build x64 installer and portable (no publish)
+        run: npm run dist -- --x64
+      - name: Verify exact artifacts and record hashes
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json).version
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $version.Length -gt 24) {
+            throw 'Invalid package release version.'
+          }
+          $names = @("TimurBrowser-Setup-$version.exe", "TimurBrowser-Portable-$version.exe")
+          $output = Join-Path $env:RUNNER_TEMP 'timurbrowser-qa-output'
+          New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
+          $entries = @(
+            foreach ($name in $names) {
+              $file = Get-Item -LiteralPath (Join-Path 'dist' $name) -ErrorAction Stop
+              if ($file.PSIsContainer -or $file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Expected a non-empty ordinary Windows artifact.'
+              }
+              $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+              Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $output $name)
+              [pscustomobject]@{ name = $name; bytes = $file.Length; sha256 = $hash }
+              Write-Host "Built: $name ($($file.Length) bytes), SHA-256 $hash"
+            }
+          )
+          if ($entries.Count -ne 2) { throw 'Both artifacts are required.' }
+          [pscustomobject]@{ commit = $env:GITHUB_SHA; version = $version; files = $entries } |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $output 'manifest.json') -Encoding UTF8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TimurBrowser-Windows-QA-unsigned-unreleased
+          path: |
+            ${{ runner.temp }}/timurbrowser-qa-output/TimurBrowser-Setup-*.exe
+            ${{ runner.temp }}/timurbrowser-qa-output/TimurBrowser-Portable-*.exe
+            ${{ runner.temp }}/timurbrowser-qa-output/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  startup-smoke:
+    name: Native Windows startup (${{ matrix.mode }} / ${{ matrix.profile }})
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: installed
+            profile: fresh
+          - mode: portable
+            profile: fresh
+          - mode: installed
+            profile: legacy-nova
+          - mode: installed
+            profile: legacy-package
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: TimurBrowser-Windows-QA-unsigned-unreleased
+          path: ${{ runner.temp }}/timurbrowser-qa-input
+      - name: Verify package and test actual window, local tabs, exit, relaunch
+        shell: powershell
+        env:
+          QA_MODE: ${{ matrix.mode }}
+          QA_PROFILE: ${{ matrix.profile }}
+          QA_ARTIFACT_DIRECTORY: ${{ runner.temp }}/timurbrowser-qa-input
+        run: |
+          & ./desktop/tests/windows-artifact-smoke.ps1 -Mode $env:QA_MODE -ArtifactDirectory $env:QA_ARTIFACT_DIRECTORY -ProfileMode $env:QA_PROFILE
+
+  verify-windows:
+    name: Verify exact Windows-only artifact set after native QA
+    needs: [build, startup-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: TimurBrowser-Windows-QA-unsigned-unreleased
+          path: ${{ runner.temp }}/timurbrowser-release-input
+      - name: Verify release policy and same-run exact artifacts
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/timurbrowser-release-input
+        run: |
+          python3 desktop/tests/windows-release-manifest.py --self-test
+          python3 desktop/tests/windows-release-manifest.py --artifact-dir "$ARTIFACT_DIR" --commit "$GITHUB_SHA"
+
+  publish-windows:
+    # No pull-request or branch publication. Only an explicit manual dispatch
+    # on exact main with all four native smokes and artifact verification green.
+    name: Publish verified Windows-only release (manual main only)
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_windows && github.ref == 'refs/heads/main' && inputs.expected_commit == github.sha && github.repository == 'boxtimur003-collab/nova-browser'
+    needs: [build, startup-smoke, verify-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: timurbrowser-windows-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: TimurBrowser-Windows-QA-unsigned-unreleased
+          path: ${{ runner.temp }}/timurbrowser-release-input
+      - name: Create draft, verify exact uploaded digests, then publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          ARTIFACT_DIR: ${{ runner.temp }}/timurbrowser-release-input
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GH_REPO" = boxtimur003-collab/nova-browser
+          test "$GITHUB_REF" = refs/heads/main
+          test "$EXPECTED_COMMIT" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          work="$(mktemp -d "$RUNNER_TEMP/timurbrowser-release.XXXXXX")"
+          verifier=desktop/tests/windows-release-manifest.py
+          python3 "$verifier" --artifact-dir "$ARTIFACT_DIR" --commit "$GITHUB_SHA" > "$work/verified.json"
+          version="$(jq -er .version "$work/verified.json")"
+          tag="$(jq -er .tag "$work/verified.json")"
+          test "$tag" = "windows-v$version"
+          # Fail closed if there is ANY existing release (including a draft) or
+          # tag of the same name. Never overwrite, resume or delete another release.
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$work/releases.json"
+          jq -e --arg tag "$tag" '[ .[][] | select(.tag_name == $tag) ] | length == 0' "$work/releases.json"
+          gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" > "$work/refs.json"
+          jq -e --arg ref "refs/tags/$tag" '[ .[] | select(.ref == $ref) ] | length == 0' "$work/refs.json"
+          printf '%s\n' 'Windows only: unsigned x64 installer and portable; both passed same-run native Windows QA. Synthetic local profile migration checked. Android excluded; no real user upgrade or signing claim.' > "$work/notes.txt"
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "TimurBrowser Windows $version" --notes-file "$work/notes.txt" --latest=false \
+            "$ARTIFACT_DIR/TimurBrowser-Setup-$version.exe" "$ARTIFACT_DIR/TimurBrowser-Portable-$version.exe" "$ARTIFACT_DIR/manifest.json"
+          id="$(gh release view "$tag" --json databaseId --jq .databaseId)"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/releases/$id" > "$work/draft.json"
+          python3 "$verifier" --artifact-dir "$ARTIFACT_DIR" --commit "$GITHUB_SHA" --release-json "$work/draft.json" --release-state draft
+          # Draft upload can take time. Revalidate exact main and any tag
+          # before making the verified draft public.
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" > "$work/refs-before-publish.json"
+          jq -e --arg ref "refs/tags/$tag" --arg commit "$GITHUB_SHA" \
+            '[ .[] | select(.ref == $ref) ] | (length == 0) or (length == 1 and .[0].object.type == "commit" and .[0].object.sha == $commit)' "$work/refs-before-publish.json"
+          gh release edit "$tag" --draft=false --latest
+          gh api "repos/$GH_REPO/releases/$id" > "$work/published.json"
+          python3 "$verifier" --artifact-dir "$ARTIFACT_DIR" --commit "$GITHUB_SHA" --release-json "$work/published.json" --release-state published
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.type)" = commit
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+          printf 'Verified Windows-only release: %s\n' "$tag"
