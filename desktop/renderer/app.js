@@ -482,6 +482,9 @@ async function closeTab(id) {
     // while native preparation of the replacement is still pending.
     if(document.activeElement===$('#addr'))$('#addr').blur();
     activate(null,false);
+    // Commit the deliberate close before asynchronous replacement preparation.
+    // If the app exits meanwhile, startup opens a blank rather than a closed page.
+    persist();
     // Explicit address navigation from an empty window supersedes an
     // automatic blank replacement, regardless of native preparation order.
     const recovery=++emptyRecoveryEpoch;
