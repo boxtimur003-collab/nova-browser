@@ -352,7 +352,10 @@ async function openTab(o = {}) {
   $('#views').appendChild(wv);
   const at = o.after ? S.tabs.indexOf(o.after) : -1;
   if (at >= 0) S.tabs.splice(at + 1, 0, t); else S.tabs.push(t);
-  if (o.activate !== false) activate(t.id); else renderTabs();
+  // Explicit ordinary chrome requests can finish native preparation out of
+  // order. Create the tab, but keep the user's intervening selection.
+  const activateNow=o.activate!==false&&(!o.activateWhen||!cur()||o.activateWhen());
+  if (activateNow) activate(t.id); else renderTabs();
   persist();
   return t;
   } catch { toast('Не удалось создать вкладку'); return null; } finally {
@@ -363,6 +366,14 @@ async function openTab(o = {}) {
       if(partition===S.incog)void retireIncognito(partition);
     }
   }
+}
+
+let ordinaryOpenIntent=0;
+function openOrdinaryFromChrome(){
+  // An inadmissible extra click at capacity must not supersede a real request.
+  if(S.tabs.length+S.pendingTabs>=MAX_TABS)return openTab();
+  const intent=++ordinaryOpenIntent,context=reopenContextEpoch;
+  return openTab({activateWhen:()=>intent===ordinaryOpenIntent&&context===reopenContextEpoch});
 }
 
 function nativeTarget(raw){return safeWebUrl(raw)||(raw&&isStart(raw)?raw:null);}
@@ -1213,7 +1224,7 @@ panels.shortcuts=(p)=>{
 
 /* ============ команды и события ============ */
 const newMenu = (anchor) => popupMenu(anchor, [
-  { icon: 'plus', label: 'Новая вкладка', fn: () => openTab() },
+  { icon: 'plus', label: 'Новая вкладка', fn: () => openOrdinaryFromChrome() },
   { icon: 'mask', label: 'Инкогнито', fn: () => openTab({ mode: 'incognito' }) },
   { icon: 'bolt', label: 'Ultra Incognito (новая среда)', fn: () => openTab({ mode: 'ultra' }) }
 ]);
@@ -1233,7 +1244,7 @@ function cmd(c) {
     case 'findclose': closeFind();break;
     case 'findnext': stepFind('next');break;
     case 'findprev': stepFind('prev');break;
-    case 'newtab': openTab(); break;
+    case 'newtab': openOrdinaryFromChrome(); break;
     case 'newincog': openTab({ mode: 'incognito' }); break;
     case 'newultra': openTab({ mode: 'ultra' }); break;
     case 'close': if (t) closeTab(t.id); break;
@@ -1270,7 +1281,7 @@ async function init() {
   $('#homebtn').onclick=()=>{const t=cur();if(t)navigate(startUrl(t.mode),true);};
   $('#downloadbtn').onclick=()=>showPanel('downloads');
   $('#mainmenu').onclick=()=>popupMenu($('#mainmenu'),[
-    {icon:'plus',label:'Новая вкладка',fn:()=>openTab()},
+    {icon:'plus',label:'Новая вкладка',fn:()=>openOrdinaryFromChrome()},
     {icon:'reopen',label:'Вернуть закрытую вкладку',fn:()=>void reopenClosed()},
     {icon:'mask',label:'Инкогнито',fn:()=>openTab({mode:'incognito'})},
     {icon:'bolt',label:'Новый профиль Ultra',fn:()=>openTab({mode:'ultra'})},null,
@@ -1306,7 +1317,7 @@ async function init() {
     else if(e.key==='Escape'&&S.panel){e.preventDefault();closePanel();}
   });
 
-  $('#newtab').onclick = () => openTab();
+  $('#newtab').onclick = () => openOrdinaryFromChrome();
   $('#newtab').oncontextmenu = (e) => { e.preventDefault(); newMenu($('#newtab')); };
   $('#newmenu').onclick = () => newMenu($('#newtab'));
   $('#back').onclick = () => cmd('back'); $('#fwd').onclick = () => cmd('forward');
