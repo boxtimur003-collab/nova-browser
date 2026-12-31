@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 
-const app=fs.readFileSync(path.join(__dirname,'../renderer/app.js'),'utf8');
+const app=fs.readFileSync(path.join(__dirname,'../renderer/app.js'),'utf8').replace(/\r\n/g,'\n');
 const a=app.indexOf('function downloadRow(d){')>=0?app.indexOf('function downloadRow(d){'):app.indexOf('panels.downloads = (p) => {');
 const b=app.indexOf('\npanels.envs',a);
 const c=app.indexOf("  nova.on('download', (d) => {");
