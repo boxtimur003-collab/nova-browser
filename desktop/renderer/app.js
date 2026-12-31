@@ -1346,7 +1346,7 @@ async function init() {
 
   $('#newtab').onclick = () => openOrdinaryFromChrome();
   $('#newtab').oncontextmenu = (e) => { e.preventDefault(); newMenu($('#newtab')); };
-  $('#newmenu').onclick = () => newMenu($('#newtab'));
+  $('#newmenu').onclick = () => newMenu($('#newmenu'));
   $('#back').onclick = () => cmd('back'); $('#fwd').onclick = () => cmd('forward');
   $('#reload').onclick = () => { const t = cur(); if (!t) return; if(t.loading||t.mainPending){if(F.tab===t)closeFind(false);const explicit=TimurNavigation.explicitCurrent(t,t.navGeneration);if(explicit)cancelExplicit(t,t.wv,true);else cancelRaw(t,t.wv);}else cmd('reload'); };
   $('#keybtn').onclick = () => showPanel('vault');
