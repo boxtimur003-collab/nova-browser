@@ -1069,16 +1069,27 @@ panels.history = async (p) => {
   syncClear();
 };
 
+// Render a single changing row without recreating the whole download history.
+function downloadRow(d){
+  const pct = d.total>0 ? Math.max(0,Math.min(100,Math.round((d.received/d.total)*100))) : 0;
+  const st = d.state === 'completed' ? 'Готово' : d.state === 'progressing' ? (d.total>0?`${pct}%`:'Загрузка…') : d.state === 'interrupted' ? 'Прервано' : 'Отменено';
+  const row=h('div', 'row', `<div class="grow"><div class="t1">${esc(d.name)}</div><div class="t2">${st}</div>${d.state === 'progressing' ? `<div class="bar${d.total>0?'':' indeterminate'}" role="progressbar" aria-label="Ход загрузки"${d.total>0?` aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"`:''}><i style="width:${d.total>0?pct:35}%"></i></div>` : ''}</div>`);
+  row.id='download-row-'+d.id;
+  return row;
+}
 panels.downloads = (p) => {
   if(!$('#dl',p))p.innerHTML = panelHeader('Загрузки')+'<p class="sub">Обычные HTTPS-загрузки требуют выбора файла. В приватных вкладках загрузки отключены.</p><div id="dl"></div>';
   const l = $('#dl', p);l.textContent='';
   if (!S.dl.size) l.innerHTML = '<div class="empty-state">Загрузок пока нет</div>';
-  for (const d of [...S.dl.values()].reverse()) {
-    const pct = d.total>0 ? Math.max(0,Math.min(100,Math.round((d.received/d.total)*100))) : 0;
-    const st = d.state === 'completed' ? 'Готово' : d.state === 'progressing' ? (d.total>0?`${pct}%`:'Загрузка…') : d.state === 'interrupted' ? 'Прервано' : 'Отменено';
-    l.appendChild(h('div', 'row', `<div class="grow"><div class="t1">${esc(d.name)}</div><div class="t2">${st}</div>${d.state === 'progressing' ? `<div class="bar${d.total>0?'':' indeterminate'}" role="progressbar" aria-label="Ход загрузки"${d.total>0?` aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"`:''}><i style="width:${d.total>0?pct:35}%"></i></div>` : ''}</div>`));
-  }
+  for (const d of [...S.dl.values()].reverse()) l.appendChild(downloadRow(d));
 };
+function updateDownloadRow(p,d){
+  const l=$('#dl',p);if(!l){panels.downloads(p);return;}
+  const row=downloadRow(d),existing=document.getElementById(row.id);
+  if(existing?.parentElement===l){existing.replaceWith(row);return;}
+  if(l.firstElementChild?.classList.contains('empty-state'))l.replaceChildren();
+  l.prepend(row);
+}
 
 panels.envs = async (p,epoch=panelEpoch) => {
   await refreshEnvs();if(epoch!==panelEpoch||S.panel!=='envs')return;
@@ -1376,7 +1387,7 @@ async function init() {
   nova.on('download', (d) => {
     S.dl.set(d.id, d);
     if (d.state === 'completed') toast('Загружено: ' + d.name);
-    if (S.panel === 'downloads') panels.downloads($('#panel'));
+    if (S.panel === 'downloads') updateDownloadRow($('#panel'),d);
   });
 
   const envMap = new Map(S.envs.map(e=>[e.id,e]));
