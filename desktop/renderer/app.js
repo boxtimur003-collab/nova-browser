@@ -1343,6 +1343,12 @@ async function init() {
   const addr = $('#addr');
   addr.onfocus = () => addr.select();
   addr.onkeydown = (e) => {
+    // Enter/Escape can confirm or cancel an IME composition, not navigation.
+    // Let the IME handle them, but keep the keystroke out of chrome shortcuts.
+    if ((e.isComposing || e.keyCode === 229) && (e.key === 'Enter' || e.key === 'Escape')) {
+      e.stopPropagation();
+      return;
+    }
     if (e.key === 'Enter') {
       const u=toUrl(addr.value);addr.blur();if(!u)return;
       if(cur())navigate(u);
