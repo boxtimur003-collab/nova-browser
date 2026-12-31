@@ -99,6 +99,13 @@ function toUrl(t) {
   if (/^https?:\/\//i.test(t)) return safeWebUrl(t);
   if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^localhost:\d+/i.test(t) && !/^[\w.-]+\.[\w.-]+:\d+/i.test(t)) return null;
   if (!/\s/.test(t) && /^[\w-]+(\.[\w-]+)+(:\d+)?([/?#].*)?$/.test(t)) return 'https://' + t;
+  // A dotted Unicode hostname is also an address. Return URL's canonical
+  // IDNA form through the existing credential/protocol/control-character gate.
+  const idn = /^([\p{L}\p{N}\p{M}-]+(?:\.[\p{L}\p{N}\p{M}-]+)+)(?::\d+)?(?:[/?#].*)?$/u.exec(t);
+  if (!/\s/.test(t) && idn && /[^\x00-\x7f]/u.test(idn[1])) {
+    const url = safeWebUrl('https://' + t);
+    if (url) return url;
+  }
   if (/^localhost(:\d+)?([/?#].*)?$/i.test(t)) return 'http://' + t;
   return ENG[cfg.engine][1] + encodeURIComponent(t);
 }
