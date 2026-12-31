@@ -54,3 +54,36 @@ test('ordinary address Enter calls navigation with canonical IDNA; rejects crede
    calls.length=0;addr.value=value;addr.onkeydown({key:'Enter'});assert.deepEqual(calls,['blur']);
  }
 });
+
+function installAddressFixture(){
+ const from=app.indexOf('  addr.onkeydown = (e) => {');
+ const to=app.indexOf('  addr.onblur = () => setAddr(cur());',from);
+ assert.ok(from>=0&&to>from,'address field keyboard handler not found');
+ const calls=[];
+ const current={mode:'normal'};
+ const addr={value:'пример.рф',blur(){calls.push('blur')}};
+ Object.assign(context,{addr,cur:()=>current,navigate:u=>calls.push(['navigate',u]),
+   setAddr:t=>calls.push(['reset',t.mode]),focusActiveSurface:()=>calls.push('focus')});
+ vm.runInContext(app.slice(from,to),context);
+ function key(key,extra={}){
+  calls.length=0;
+  addr.onkeydown({key,isComposing:false,keyCode:0,preventDefault:()=>calls.push('prevent'),
+    stopPropagation:()=>calls.push('stop'),...extra});
+  return [...calls];
+ }
+ return {key};
+}
+test('IME composition confirmation and cancellation stay in the address editor',()=>{
+ const {key}=installAddressFixture();
+ assert.deepEqual(['Enter','Escape'].map(button=>key(button,{isComposing:true})),[['stop'],['stop']]);
+});
+test('legacy IME key code 229 does not submit or blur the address editor',()=>{
+ const {key}=installAddressFixture();
+ assert.deepEqual(['Enter','Escape'].map(button=>key(button,{keyCode:229})),[['stop'],['stop']]);
+});
+test('ordinary Enter and Escape still navigate or restore focus',()=>{
+ const {key}=installAddressFixture();
+ assert.deepEqual(key('Enter'),['blur',['navigate','https://xn--e1afmkfd.xn--p1ai/']]);
+ assert.deepEqual(key('Escape'),['prevent','blur',['reset','normal'],'focus']);
+ assert.deepEqual(key('ArrowDown'),[]);
+});
