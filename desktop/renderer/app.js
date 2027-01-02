@@ -155,6 +155,7 @@ function modal({ title, text = '', fields = [], ok = 'ОК', cancel = 'Отме�
     k.onclick = () => close(inputs.length ? inputs.map((i) => i.value) : true);
     bg.onmousedown = (e) => { if (e.target === bg) close(null); };
     m.onkeydown = (e) => {
+      if (inputs.includes(e.target) && (e.isComposing || e.keyCode === 229) && (e.key === 'Enter' || e.key === 'Escape')) { e.stopPropagation();return; }
       if (e.key === 'Escape') { e.preventDefault();close(null);return; }
       if (e.key === 'Enter' && inputs.includes(e.target) && !danger) { e.preventDefault();k.click();return; }
       if(e.key==='Tab'){
@@ -934,7 +935,10 @@ panels.tabsearch=(p,renderEpoch=panelEpoch)=>{
     if(focusedId){const replacement=[...list.children].find(button=>button.dataset.tabId===focusedId);(replacement||input).focus();}
   };
   input.oninput=refreshTabSearch;
-  input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();choose(results[0]);}};
+  input.onkeydown=e=>{
+    if((e.isComposing||e.keyCode===229)&&(e.key==='Enter'||e.key==='Escape')){e.stopPropagation();return;}
+    if(e.key==='Enter'){e.preventDefault();choose(results[0]);}
+  };
   refreshTabSearch();
 };
 
@@ -1303,7 +1307,10 @@ async function init() {
   $('#find-next').innerHTML=svg('chev');$('#find-close').innerHTML=svg('close');
   $('#find-prev').onclick=()=>stepFind('prev');$('#find-next').onclick=()=>stepFind('next');$('#find-close').onclick=()=>closeFind();
   $('#find-input').oninput=scheduleFind;
-  $('#find-input').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();stepFind(e.shiftKey?'prev':'next');}};
+  $('#find-input').onkeydown=e=>{
+    if((e.isComposing||e.keyCode===229)&&(e.key==='Enter'||e.key==='Escape')){e.stopPropagation();return;}
+    if(e.key==='Enter'){e.preventDefault();e.stopPropagation();stepFind(e.shiftKey?'prev':'next');}
+  };
   $('#error-retry').onclick=()=>void retryFailed(true);$('#error-back').onclick=()=>cmd('back');
   $('#homebtn').onclick=()=>{const t=cur();if(t)navigate(startUrl(t.mode),true);};
   $('#downloadbtn').onclick=()=>showPanel('downloads');
@@ -1333,6 +1340,8 @@ async function init() {
   window.addEventListener('blur',hideSensitive);document.addEventListener('visibilitychange',()=>{if(document.hidden){hideSensitive();closeFind(false);}});
   document.addEventListener('keydown',e=>{
     if(activeModal||$('#overlay').classList.contains('on'))return;
+    // Let IME confirmation/cancellation finish without invoking chrome shortcuts.
+    if((e.isComposing||e.keyCode===229)&&(e.key==='Enter'||e.key==='Escape'))return;
     if(e.key.toLowerCase()==='t'&&(e.ctrlKey||e.metaKey)&&e.shiftKey&&!e.altKey){e.preventDefault();if(!e.repeat)void reopenClosed();}
     else if((e.ctrlKey||e.metaKey)&&!e.altKey&&['+','='].includes(e.key)){e.preventDefault();if(!e.repeat)void shortcutZoom('in');}
     else if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key==='-'){e.preventDefault();if(!e.repeat)void shortcutZoom('out');}
